@@ -1009,6 +1009,16 @@ impl Page {
             .dblclick_with_cancel(selector, options.timeout, cancel)
     }
 
+    /// Click at viewport coordinates through Chromium's input domain.
+    pub fn mouse_click(&self, x: f64, y: f64, options: ActionOptions) -> Result<()> {
+        self.inner.mouse_click(x, y, options.timeout)
+    }
+
+    /// Scroll at viewport coordinates through Chromium's input domain.
+    pub fn mouse_wheel(&self, x: f64, y: f64, delta_y: f64, options: ActionOptions) -> Result<()> {
+        self.inner.mouse_wheel(x, y, delta_y, options.timeout)
+    }
+
     /// Strictly resolve two selectors, auto-wait, and physically drag the first
     /// element to the second through Chromium's native mouse input pipeline.
     pub fn drag_and_drop(
@@ -1084,6 +1094,11 @@ impl Page {
     ) -> Result<()> {
         self.inner
             .fill_with_cancel(selector, value, options.timeout, cancel)
+    }
+
+    /// Set files on a file input without opening a chooser.
+    pub fn set_input_files(&self, selector: &str, paths: &[PathBuf]) -> Result<()> {
+        self.inner.set_input_files(selector, paths)
     }
 
     /// Focus the element and type through Chromium's native input domain.

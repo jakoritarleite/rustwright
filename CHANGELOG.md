@@ -53,6 +53,19 @@ All notable user-facing changes to Rustwright are documented in this file.
 - Hardened sync and async context creation rollback and close disposal retries.
 - Fixed `show-trace` and `trace` to decode percent-encoded `file:` URLs and to accept Windows drive-letter paths such as `C:\traces\run.zip` instead of rejecting them as remote URLs.
 
+## [0.3.1] - 2026-11-03
+
+### Added
+
+- Added `RustwrightPage::set_input_files` and `Page::set_input_files`, which
+  set a file input's files through `DOM.setFileInputFiles` without opening a
+  chooser. Paths are canonicalized, and a missing path or a directory fails
+  before any CDP command is sent.
+- Added `RustwrightPage::mouse_click` and `Page::mouse_click`, which dispatch
+  `mousePressed` and `mouseReleased` at viewport coordinates.
+- Added `RustwrightPage::mouse_wheel` and `Page::mouse_wheel`, which dispatch
+  one `mouseWheel` event with a vertical delta at viewport coordinates.
+
 ## [0.3.0] - 2026-08-16
 
 ### Added

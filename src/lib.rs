@@ -9622,6 +9622,171 @@ multiline-compatible = """4.5.6"""
     }
 
     #[tokio::test]
+    async fn native_set_input_files_sends_canonical_paths_to_backend_node() {
+        let mut harness = navigation_test_harness(4);
+        warm_main_frame_cache(&harness.page);
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("resume.pdf");
+        std::fs::write(&file, b"%PDF-1.4").unwrap();
+        let expected = std::fs::canonicalize(&file)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let page = Arc::clone(&harness.page);
+        let files = vec![expected.clone()];
+        let task = tokio::spawn(async move {
+            set_input_files_for_page(
+                page,
+                r#"{"kind":"css","selector":"div.dropzone input[type=file]"}"#,
+                files,
+                Duration::from_secs(2),
+            )
+            .await
+        });
+
+        let world = harness.next_command("Page.createIsolatedWorld").await;
+        assert_eq!(world["params"]["frameId"], "main-frame");
+        harness.reply(&world, json!({ "executionContextId": 7 }));
+        let evaluate = harness.next_command("Runtime.evaluate").await;
+        assert_eq!(evaluate["params"]["contextId"], 7);
+        harness.reply(
+            &evaluate,
+            json!({ "result": { "type": "object", "objectId": "file-input" } }),
+        );
+        let describe = harness.next_command("DOM.describeNode").await;
+        assert_eq!(describe["params"]["objectId"], "file-input");
+        harness.reply(&describe, json!({ "node": { "backendNodeId": 42 } }));
+        let release = harness.next_command("Runtime.releaseObject").await;
+        assert_eq!(release["params"]["objectId"], "file-input");
+        harness.reply(&release, json!({}));
+        let set_files = harness.next_command("DOM.setFileInputFiles").await;
+        assert_eq!(
+            set_files["params"],
+            json!({ "backendNodeId": 42, "files": [expected] })
+        );
+        assert_eq!(set_files["sessionId"], "page-session");
+        harness.reply(&set_files, json!({}));
+
+        task.await.unwrap().unwrap();
+        assert!(harness.try_next_command_any().is_none());
+    }
+
+    #[test]
+    fn native_set_input_files_refuses_missing_path_before_sending_commands() {
+        let mut harness = navigation_test_harness(4);
+        let page = RustwrightPage {
+            inner: Arc::clone(&harness.page),
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("missing.pdf");
+
+        let error = page
+            .set_input_files("input[type=file]", &[missing.clone()])
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains(&missing.display().to_string()));
+        assert!(message.contains("does not exist"));
+        assert!(harness.try_next_command_any().is_none());
+    }
+
+    #[test]
+    fn native_set_input_files_refuses_directory_before_sending_commands() {
+        let mut harness = navigation_test_harness(4);
+        let page = RustwrightPage {
+            inner: Arc::clone(&harness.page),
+        };
+        let directory = tempfile::tempdir().unwrap();
+
+        let error = page
+            .set_input_files("input[type=file]", &[directory.path().to_path_buf()])
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains(&directory.path().display().to_string()));
+        assert!(message.contains("not a regular file"));
+        assert!(harness.try_next_command_any().is_none());
+    }
+
+    #[tokio::test]
+    async fn native_mouse_click_dispatches_press_then_release_at_point() {
+        let mut harness = navigation_test_harness(4);
+        let page = Arc::clone(&harness.page);
+        let click = tokio::spawn(async move {
+            dispatch_mouse_click_at_point(page, 12.5, 34.0, Duration::from_secs(1)).await
+        });
+
+        let moved = harness.next_command("Input.dispatchMouseEvent").await;
+        assert_eq!(moved["sessionId"], "page-session");
+        assert_eq!(moved["params"]["type"], "mouseMoved");
+        assert_eq!(moved["params"]["x"], 12.5);
+        assert_eq!(moved["params"]["y"], 34.0);
+        harness.reply(&moved, json!({}));
+        let press = harness.next_command("Input.dispatchMouseEvent").await;
+        assert_eq!(press["sessionId"], "page-session");
+        assert_eq!(
+            press["params"],
+            json!({
+                "type": "mousePressed",
+                "x": 12.5,
+                "y": 34.0,
+                "button": "left",
+                "buttons": 1,
+                "clickCount": 1,
+                "modifiers": 0,
+            })
+        );
+        harness.reply(&press, json!({}));
+        let release = harness.next_command("Input.dispatchMouseEvent").await;
+        assert_eq!(
+            release["params"],
+            json!({
+                "type": "mouseReleased",
+                "x": 12.5,
+                "y": 34.0,
+                "button": "left",
+                "buttons": 0,
+                "clickCount": 1,
+                "modifiers": 0,
+            })
+        );
+        harness.reply(&release, json!({}));
+
+        click.await.unwrap().unwrap();
+        assert!(harness.try_next_command_any().is_none());
+    }
+
+    #[tokio::test]
+    async fn native_mouse_wheel_dispatches_one_wheel_event_at_point() {
+        let mut harness = navigation_test_harness(4);
+        let page = Arc::clone(&harness.page);
+        let wheel = tokio::spawn(async move {
+            dispatch_mouse_wheel_at_point(page, 50.0, 60.0, 240.0, Duration::from_secs(1)).await
+        });
+
+        let event = harness.next_command("Input.dispatchMouseEvent").await;
+        assert_eq!(event["sessionId"], "page-session");
+        assert_eq!(
+            event["params"],
+            json!({
+                "type": "mouseWheel",
+                "x": 50.0,
+                "y": 60.0,
+                "button": "none",
+                "buttons": 0,
+                "deltaX": 0,
+                "deltaY": 240.0,
+                "clickCount": 0,
+                "modifiers": 0,
+            })
+        );
+        harness.reply(&event, json!({}));
+
+        wheel.await.unwrap().unwrap();
+        assert!(harness.try_next_command_any().is_none());
+    }
+
+    #[tokio::test]
     async fn drag_interception_timeout_still_disables_and_releases_mouse() {
         let (write_tx, mut write_rx) = mpsc::unbounded_channel();
         let pending = Arc::new(Mutex::new(HashMap::new()));
@@ -47332,6 +47497,28 @@ impl RustwrightPage {
         ))
     }
 
+    /// Click at viewport coordinates through Chromium's input domain.
+    pub fn mouse_click(&self, x: f64, y: f64, timeout_ms: Option<f64>) -> RwResult<()> {
+        let page = Arc::clone(&self.inner);
+        let timeout = BrowserInner::command_timeout(self.resolve_timeout(timeout_ms, false));
+        let browser = Arc::clone(&page.browser);
+        browser.block_on_raw(dispatch_mouse_click_at_point(page, x, y, timeout))
+    }
+
+    /// Scroll at viewport coordinates through Chromium's input domain.
+    pub fn mouse_wheel(
+        &self,
+        x: f64,
+        y: f64,
+        delta_y: f64,
+        timeout_ms: Option<f64>,
+    ) -> RwResult<()> {
+        let page = Arc::clone(&self.inner);
+        let timeout = BrowserInner::command_timeout(self.resolve_timeout(timeout_ms, false));
+        let browser = Arc::clone(&page.browser);
+        browser.block_on_raw(dispatch_mouse_wheel_at_point(page, x, y, delta_y, timeout))
+    }
+
     pub fn fill(&self, selector: &str, value: &str, timeout_ms: Option<f64>) -> RwResult<()> {
         self.fill_with_cancel(selector, value, timeout_ms, None)
     }
@@ -47375,6 +47562,21 @@ impl RustwrightPage {
             ));
         }
         result
+    }
+
+    /// Set files on a file input without opening a chooser.
+    pub fn set_input_files(&self, selector: &str, paths: &[PathBuf]) -> RwResult<()> {
+        let files = canonical_input_file_paths(paths)?;
+        let locator_json = selector_to_locator_json(selector)?;
+        let page = Arc::clone(&self.inner);
+        let timeout = BrowserInner::command_timeout(None);
+        let browser = Arc::clone(&page.browser);
+        browser.block_on_raw(set_input_files_for_page(
+            page,
+            &locator_json,
+            files,
+            timeout,
+        ))
     }
 
     /// Type through Chromium's input domain after focusing the matching element.
@@ -50027,6 +50229,124 @@ async fn enable_file_chooser_intercept_for_session(
             "Page.setInterceptFileChooserDialog",
             json!({ "enabled": true }),
             Some(session_id),
+            timeout,
+        )
+        .await
+        .map(|_| ())
+}
+
+fn canonical_input_file_paths(paths: &[PathBuf]) -> RwResult<Vec<String>> {
+    paths
+        .iter()
+        .map(|path| {
+            let canonical = fs::canonicalize(path).map_err(|error| {
+                RwError::Message(format!(
+                    "file input path does not exist: {} ({error})",
+                    path.display()
+                ))
+            })?;
+            if !fs::metadata(&canonical)
+                .map(|metadata| metadata.is_file())
+                .unwrap_or(false)
+            {
+                return Err(RwError::Message(format!(
+                    "file input path is not a regular file: {}",
+                    path.display()
+                )));
+            }
+            canonical.to_str().map(ToString::to_string).ok_or_else(|| {
+                RwError::Message(format!(
+                    "file input path is not valid UTF-8: {}",
+                    path.display()
+                ))
+            })
+        })
+        .collect()
+}
+
+async fn set_input_files_for_page(
+    page: Arc<PageInner>,
+    locator_json: &str,
+    files: Vec<String>,
+    timeout: Duration,
+) -> RwResult<()> {
+    let deadline = OperationDeadline::new(timeout);
+    let resolved = resolve_locator_action_element(&page, locator_json, 0, deadline).await?;
+    let described = page
+        .browser
+        .client
+        .send(
+            "DOM.describeNode",
+            json!({ "objectId": resolved.object_id, "depth": 0 }),
+            Some(&resolved.resolution.session_id),
+            deadline.remaining()?,
+        )
+        .await;
+    release_locator_action_element(&page, &resolved, deadline).await;
+    let backend_node_id = described?
+        .pointer("/node/backendNodeId")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| RwError::Message("file input has no backend node id".to_string()))?;
+    set_file_input_files_for_session(
+        &page.browser.client,
+        &resolved.resolution.session_id,
+        backend_node_id,
+        Value::Array(files.into_iter().map(Value::String).collect()),
+        deadline.remaining()?,
+    )
+    .await
+}
+
+async fn dispatch_mouse_click_at_point(
+    page: Arc<PageInner>,
+    x: f64,
+    y: f64,
+    timeout: Duration,
+) -> RwResult<()> {
+    let _guard = page.mouse_dispatch_lock.lock().await;
+    dispatch_mouse_click_sequence_in_session(
+        &page.browser.client,
+        &page.session_id,
+        x,
+        y,
+        x,
+        y,
+        1,
+        "left",
+        1,
+        1,
+        0.0,
+        0,
+        0,
+        OperationDeadline::new(timeout),
+    )
+    .await
+}
+
+async fn dispatch_mouse_wheel_at_point(
+    page: Arc<PageInner>,
+    x: f64,
+    y: f64,
+    delta_y: f64,
+    timeout: Duration,
+) -> RwResult<()> {
+    let _guard = page.mouse_dispatch_lock.lock().await;
+    page.browser
+        .client
+        .send(
+            "Input.dispatchMouseEvent",
+            json!({
+                "type": "mouseWheel",
+                "x": x,
+                "y": y,
+                "button": "none",
+                "buttons": 0,
+                "deltaX": 0,
+                "deltaY": delta_y,
+                "clickCount": 0,
+                "modifiers": 0,
+            }),
+            Some(&page.session_id),
             timeout,
         )
         .await
