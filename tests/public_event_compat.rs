@@ -9,6 +9,7 @@ fn exhaustive(event: RustwrightPageEvent) -> &'static str {
         RustwrightPageEvent::PageCrashed => "crashed",
         RustwrightPageEvent::Closed => "closed",
         RustwrightPageEvent::Navigated { url: _ } => "navigated",
+        RustwrightPageEvent::ScreencastFrame { .. } => "screencastframe",
     }
 }
 

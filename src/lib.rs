@@ -3618,6 +3618,7 @@ mod tests {
                 screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
                 mouse_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
                 fill_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
+                screencast: Mutex::new(None),
                 default_timeouts: Mutex::new(DefaultTimeoutRegister::default()),
                 lifecycle: Arc::new(CloseLifecycle::new()),
                 target_closed: AtomicBool::new(false),
@@ -5665,6 +5666,7 @@ multiline-compatible = """4.5.6"""
                 screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
                 mouse_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
                 fill_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
+                screencast: Mutex::new(None),
                 default_timeouts: Mutex::new(DefaultTimeoutRegister::default()),
                 lifecycle: Arc::new(CloseLifecycle::new()),
                 target_closed: AtomicBool::new(false),
@@ -5825,6 +5827,7 @@ multiline-compatible = """4.5.6"""
                 screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
                 mouse_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
                 fill_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
+                screencast: Mutex::new(None),
                 default_timeouts: Mutex::new(DefaultTimeoutRegister::default()),
                 lifecycle: Arc::new(CloseLifecycle::new()),
                 target_closed: AtomicBool::new(false),
@@ -6521,6 +6524,7 @@ multiline-compatible = """4.5.6"""
                 screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
                 mouse_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
                 fill_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
+                screencast: Mutex::new(None),
                 default_timeouts: Mutex::new(DefaultTimeoutRegister::default()),
                 lifecycle: Arc::new(CloseLifecycle::new()),
                 target_closed: AtomicBool::new(false),
@@ -9591,6 +9595,7 @@ multiline-compatible = """4.5.6"""
             screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
             mouse_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
             fill_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
+            screencast: Mutex::new(None),
             default_timeouts: Mutex::new(DefaultTimeoutRegister::default()),
             lifecycle: Arc::new(CloseLifecycle::new()),
             target_closed: AtomicBool::new(false),
@@ -9784,6 +9789,165 @@ multiline-compatible = """4.5.6"""
 
         wheel.await.unwrap().unwrap();
         assert!(harness.try_next_command_any().is_none());
+    }
+
+    #[tokio::test]
+    async fn native_screencast_start_and_stop_use_the_page_session() {
+        let mut harness = navigation_test_harness(4);
+        let page = Arc::clone(&harness.page);
+        let start = tokio::spawn(async move {
+            start_screencast_for_page(page, 70, 1280, 720, Duration::from_secs(1)).await
+        });
+
+        let command = harness.next_command("Page.startScreencast").await;
+        assert_eq!(command["sessionId"], "page-session");
+        assert_eq!(
+            command["params"],
+            json!({
+                "format": "jpeg",
+                "quality": 70,
+                "maxWidth": 1280,
+                "maxHeight": 720,
+                "everyNthFrame": 1,
+            })
+        );
+        harness.reply(&command, json!({}));
+        start.await.unwrap().unwrap();
+        assert!(!RustwrightPage {
+            inner: Arc::clone(&harness.page)
+        }
+        .screencast_uses_page_socket());
+
+        let page = Arc::clone(&harness.page);
+        let stop =
+            tokio::spawn(
+                async move { stop_screencast_for_page(page, Duration::from_secs(1)).await },
+            );
+        let command = harness.next_command("Page.stopScreencast").await;
+        assert_eq!(command["sessionId"], "page-session");
+        assert_eq!(command["params"], json!({}));
+        harness.reply(&command, json!({}));
+        stop.await.unwrap().unwrap();
+        assert!(harness.try_next_command_any().is_none());
+    }
+
+    #[tokio::test]
+    async fn native_screencast_ack_routes_to_the_streaming_connection() {
+        let mut harness = navigation_test_harness(4);
+        let page = Arc::clone(&harness.page);
+        let ack = tokio::spawn(async move {
+            ack_screencast_frame_for_page(page, 8, Duration::from_secs(1)).await
+        });
+        let command = harness.next_command("Page.screencastFrameAck").await;
+        assert_eq!(command["sessionId"], "page-session");
+        assert_eq!(command["params"], json!({ "sessionId": 8 }));
+        harness.reply(&command, json!({}));
+        ack.await.unwrap().unwrap();
+
+        let mut socket_harness = navigation_test_harness(4);
+        let socket = Arc::clone(&socket_harness.page.browser.client);
+        *harness.page.screencast.lock().unwrap() = Some(ScreencastStream {
+            owner: ScreencastOwner::PageSocket(Arc::clone(&socket)),
+            forwarder: None,
+        });
+        let page = Arc::clone(&harness.page);
+        let ack = tokio::spawn(async move {
+            ack_screencast_frame_for_page(page, 9, Duration::from_secs(1)).await
+        });
+        let command = socket_harness.next_command("Page.screencastFrameAck").await;
+        assert!(command.get("sessionId").is_none());
+        assert_eq!(command["params"], json!({ "sessionId": 9 }));
+        socket_harness.reply(&command, json!({}));
+        ack.await.unwrap().unwrap();
+        assert!(harness.try_next_command_any().is_none());
+    }
+
+    #[tokio::test]
+    async fn native_screencast_stop_closes_the_page_socket() {
+        let mut harness = navigation_test_harness(4);
+        let mut socket_harness = navigation_test_harness(4);
+        let socket = Arc::clone(&socket_harness.page.browser.client);
+        *harness.page.screencast.lock().unwrap() = Some(ScreencastStream {
+            owner: ScreencastOwner::PageSocket(Arc::clone(&socket)),
+            forwarder: None,
+        });
+
+        let page = Arc::clone(&harness.page);
+        let stop =
+            tokio::spawn(
+                async move { stop_screencast_for_page(page, Duration::from_secs(1)).await },
+            );
+        let command = socket_harness.next_command("Page.stopScreencast").await;
+        assert!(command.get("sessionId").is_none());
+        socket_harness.reply(&command, json!({}));
+        stop.await.unwrap().unwrap();
+
+        assert!(matches!(
+            socket_harness.write_rx.try_recv(),
+            Ok(CdpOutgoing::Close)
+        ));
+        assert!(harness.page.screencast.lock().unwrap().is_none());
+        assert!(harness.try_next_command_any().is_none());
+    }
+
+    #[test]
+    fn native_screencast_frame_maps_with_its_session_and_metadata() {
+        let harness = navigation_test_harness(4);
+        let event = json!({
+            "sessionId": "page-session",
+            "method": "Page.screencastFrame",
+            "params": {
+                "sessionId": 12,
+                "data": "L2RvY3VtZW50",
+                "metadata": { "offsetTop": 0.0, "pageScaleFactor": 1.0 },
+            },
+        });
+
+        let (event, terminal) =
+            native_page_event_from_cdp(&harness.page, &event).expect("screencast frame");
+        assert!(!terminal);
+        match event {
+            RustwrightPageEvent::ScreencastFrame {
+                session_id,
+                data,
+                metadata,
+            } => {
+                assert_eq!(session_id, 12);
+                assert_eq!(data, "L2RvY3VtZW50");
+                assert_eq!(metadata["pageScaleFactor"], 1.0);
+            }
+            other => panic!("unexpected page event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn native_screencast_needs_a_page_socket_only_for_the_not_attached_refusal() {
+        assert!(screencast_needs_page_socket(&RwError::Cdp {
+            method: "Page.startScreencast".to_string(),
+            message: "Not attached to an active page".to_string(),
+        }));
+        assert!(!screencast_needs_page_socket(&RwError::Cdp {
+            method: "Page.startScreencast".to_string(),
+            message: "Target closed".to_string(),
+        }));
+        assert!(!screencast_needs_page_socket(&RwError::Disconnected));
+    }
+
+    #[test]
+    fn native_screencast_page_endpoint_keeps_the_browser_authority() {
+        assert_eq!(
+            page_socket_endpoint(
+                "ws://127.0.0.1:9333/devtools/browser/f4db03e1-929b",
+                "ABC123"
+            )
+            .unwrap(),
+            "ws://127.0.0.1:9333/devtools/page/ABC123"
+        );
+        assert_eq!(
+            page_socket_endpoint("wss://browser.example.test/devtools/browser", "ABC123").unwrap(),
+            "wss://browser.example.test/devtools/page/ABC123"
+        );
+        assert!(page_socket_endpoint("127.0.0.1:9333", "ABC123").is_err());
     }
 
     #[tokio::test]
@@ -10401,6 +10565,7 @@ multiline-compatible = """4.5.6"""
                 screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
                 mouse_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
                 fill_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
+                screencast: Mutex::new(None),
                 default_timeouts: Mutex::new(DefaultTimeoutRegister::default()),
                 lifecycle: Arc::new(CloseLifecycle::new()),
                 target_closed: AtomicBool::new(false),
@@ -12687,6 +12852,7 @@ multiline-compatible = """4.5.6"""
             screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
             mouse_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
             fill_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
+            screencast: Mutex::new(None),
             default_timeouts: Mutex::new(DefaultTimeoutRegister::default()),
             lifecycle: Arc::new(CloseLifecycle::new()),
             target_closed: AtomicBool::new(false),
@@ -21377,6 +21543,7 @@ return this.dataset.mainWorldOverride === "observed";
                 RustwrightPageEvent::PageCrashed => "crashed",
                 RustwrightPageEvent::Closed => "closed",
                 RustwrightPageEvent::Navigated { url: _ } => "navigated",
+                RustwrightPageEvent::ScreencastFrame { .. } => "screencastframe",
             }
         }
 
@@ -30088,6 +30255,22 @@ struct PageInner {
     target_closed: AtomicBool,
     crashed: AtomicBool,
     close_target_on_drop: AtomicBool,
+    screencast: Mutex<Option<ScreencastStream>>,
+}
+
+/// The connection that owns the active screencast's frames and acks.
+///
+/// Chromium refuses `Page.startScreencast` on a flattened target session, so
+/// frames then arrive from a page-scoped socket while commands stay on the page
+/// session.
+enum ScreencastOwner {
+    Session,
+    PageSocket(Arc<CdpClient>),
+}
+
+struct ScreencastStream {
+    owner: ScreencastOwner,
+    forwarder: Option<tokio::task::JoinHandle<()>>,
 }
 
 #[derive(Default)]
@@ -30358,6 +30541,16 @@ impl PageInner {
 
 impl Drop for PageInner {
     fn drop(&mut self) {
+        if let Ok(slot) = self.screencast.get_mut() {
+            if let Some(stream) = slot.take() {
+                if let Some(forwarder) = stream.forwarder {
+                    forwarder.abort();
+                }
+                if let ScreencastOwner::PageSocket(socket) = stream.owner {
+                    socket.close();
+                }
+            }
+        }
         self.abort_iframe_setup_tasks();
         self.browser.attached_pages.remove_page(
             &self.target_id,
@@ -45966,6 +46159,7 @@ impl RustwrightNavigationHarness {
             screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
             mouse_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
             fill_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
+            screencast: Mutex::new(None),
             default_timeouts: Mutex::new(DefaultTimeoutRegister::default()),
             lifecycle: Arc::new(CloseLifecycle::new()),
             target_closed: AtomicBool::new(false),
@@ -46313,6 +46507,12 @@ pub enum RustwrightPageEvent {
     Closed,
     Navigated {
         url: String,
+    },
+    ScreencastFrame {
+        session_id: i64,
+        /// Base64 JPEG payload, kept encoded so the caller decides when to decode.
+        data: String,
+        metadata: Value,
     },
 }
 
@@ -47519,6 +47719,52 @@ impl RustwrightPage {
         browser.block_on_raw(dispatch_mouse_wheel_at_point(page, x, y, delta_y, timeout))
     }
 
+    /// Start a JPEG screencast for this page.
+    ///
+    /// Chromium refuses the start on a flattened target session. That refusal
+    /// opens a page-scoped socket for frames and acks; every other command
+    /// stays on the page session.
+    pub fn start_screencast(&self, quality: u8, max_width: u32, max_height: u32) -> RwResult<()> {
+        if quality > 100 {
+            return Err(RwError::InvalidInput(format!(
+                "screencast quality {quality} is not between 0 and 100"
+            )));
+        }
+        let page = Arc::clone(&self.inner);
+        let timeout = BrowserInner::command_timeout(None);
+        let browser = Arc::clone(&page.browser);
+        browser.block_on_raw(start_screencast_for_page(
+            page, quality, max_width, max_height, timeout,
+        ))
+    }
+
+    /// Stop the active screencast and close its page socket, if one was opened.
+    pub fn stop_screencast(&self) -> RwResult<()> {
+        let page = Arc::clone(&self.inner);
+        let timeout = BrowserInner::command_timeout(None);
+        let browser = Arc::clone(&page.browser);
+        browser.block_on_raw(stop_screencast_for_page(page, timeout))
+    }
+
+    /// Acknowledge one frame on the connection that is streaming it.
+    pub fn ack_screencast_frame(&self, session_id: i64) -> RwResult<()> {
+        let page = Arc::clone(&self.inner);
+        let timeout = BrowserInner::command_timeout(None);
+        let browser = Arc::clone(&page.browser);
+        browser.block_on_raw(ack_screencast_frame_for_page(page, session_id, timeout))
+    }
+
+    /// Whether frames are arriving from the page-scoped fallback socket.
+    pub fn screencast_uses_page_socket(&self) -> bool {
+        matches!(
+            self.inner.screencast.lock().unwrap().as_ref(),
+            Some(ScreencastStream {
+                owner: ScreencastOwner::PageSocket(_),
+                ..
+            })
+        )
+    }
+
     pub fn fill(&self, selector: &str, value: &str, timeout_ms: Option<f64>) -> RwResult<()> {
         self.fill_with_cancel(selector, value, timeout_ms, None)
     }
@@ -48468,6 +48714,22 @@ fn native_page_event_from_cdp(
                 == Some(page.session_id.as_str()) =>
         {
             Some((RustwrightPageEvent::Closed, true))
+        }
+        "Page.screencastFrame" if event_session_id == Some(page.session_id.as_str()) => {
+            let session_id = event.pointer("/params/sessionId")?.as_i64()?;
+            let data = event.pointer("/params/data")?.as_str()?.to_string();
+            let metadata = event
+                .pointer("/params/metadata")
+                .cloned()
+                .unwrap_or(Value::Null);
+            Some((
+                RustwrightPageEvent::ScreencastFrame {
+                    session_id,
+                    data,
+                    metadata,
+                },
+                false,
+            ))
         }
         _ => None,
     }
@@ -50092,6 +50354,7 @@ async fn attach_existing_page_unregistered(
                 screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
                 mouse_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
                 fill_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
+                screencast: Mutex::new(None),
                 default_timeouts: Mutex::new(DefaultTimeoutRegister::default()),
                 lifecycle: Arc::new(CloseLifecycle::new()),
                 target_closed: AtomicBool::new(false),
@@ -50372,6 +50635,175 @@ async fn set_file_input_files_for_session(
         )
         .await
         .map(|_| ())
+}
+
+async fn start_screencast_for_page(
+    page: Arc<PageInner>,
+    quality: u8,
+    max_width: u32,
+    max_height: u32,
+    timeout: Duration,
+) -> RwResult<()> {
+    stop_screencast_for_page(Arc::clone(&page), timeout).await?;
+    let params = json!({
+        "format": "jpeg",
+        "quality": quality,
+        "maxWidth": max_width,
+        "maxHeight": max_height,
+        "everyNthFrame": 1,
+    });
+    let client = Arc::clone(&page.browser.client);
+    match client
+        .send(
+            "Page.startScreencast",
+            params.clone(),
+            Some(&page.session_id),
+            timeout,
+        )
+        .await
+    {
+        Ok(_) => {
+            *page.screencast.lock().unwrap() = Some(ScreencastStream {
+                owner: ScreencastOwner::Session,
+                forwarder: None,
+            });
+            Ok(())
+        }
+        Err(error) if screencast_needs_page_socket(&error) => {
+            let endpoint = page_socket_endpoint(&page.browser.ws_endpoint, &page.target_id)?;
+            let socket = CdpClient::connect(&endpoint).await?;
+            if let Err(error) = socket
+                .send("Page.startScreencast", params, None, timeout)
+                .await
+            {
+                socket.close();
+                return Err(error);
+            }
+            let forwarder = spawn_screencast_forwarder(
+                Arc::clone(&socket),
+                Arc::clone(&client),
+                page.session_id.clone(),
+            );
+            *page.screencast.lock().unwrap() = Some(ScreencastStream {
+                owner: ScreencastOwner::PageSocket(socket),
+                forwarder: Some(forwarder),
+            });
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+async fn stop_screencast_for_page(page: Arc<PageInner>, timeout: Duration) -> RwResult<()> {
+    let Some(stream) = page.screencast.lock().unwrap().take() else {
+        return Ok(());
+    };
+    let result = match &stream.owner {
+        ScreencastOwner::Session => page
+            .browser
+            .client
+            .send(
+                "Page.stopScreencast",
+                json!({}),
+                Some(&page.session_id),
+                timeout,
+            )
+            .await
+            .map(|_| ()),
+        ScreencastOwner::PageSocket(socket) => socket
+            .send("Page.stopScreencast", json!({}), None, timeout)
+            .await
+            .map(|_| ()),
+    };
+    if let Some(forwarder) = stream.forwarder {
+        forwarder.abort();
+    }
+    if let ScreencastOwner::PageSocket(socket) = stream.owner {
+        socket.close();
+    }
+    result
+}
+
+async fn ack_screencast_frame_for_page(
+    page: Arc<PageInner>,
+    session_id: i64,
+    timeout: Duration,
+) -> RwResult<()> {
+    let page_socket = match page.screencast.lock().unwrap().as_ref() {
+        Some(ScreencastStream {
+            owner: ScreencastOwner::PageSocket(socket),
+            ..
+        }) => Some(Arc::clone(socket)),
+        _ => None,
+    };
+    let params = json!({ "sessionId": session_id });
+    match page_socket {
+        Some(socket) => {
+            socket
+                .send("Page.screencastFrameAck", params, None, timeout)
+                .await
+        }
+        None => {
+            page.browser
+                .client
+                .send(
+                    "Page.screencastFrameAck",
+                    params,
+                    Some(&page.session_id),
+                    timeout,
+                )
+                .await
+        }
+    }
+    .map(|_| ())
+}
+
+fn spawn_screencast_forwarder(
+    page_socket: Arc<CdpClient>,
+    client: Arc<CdpClient>,
+    session_id: String,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut events = page_socket.subscribe();
+        loop {
+            match events.recv().await {
+                Ok(mut event) => {
+                    if event.get("method").and_then(Value::as_str) != Some("Page.screencastFrame") {
+                        continue;
+                    }
+                    // Page-socket events carry no session envelope; stamp the page's for the one mapper.
+                    event["sessionId"] = Value::String(session_id.clone());
+                    let _ = client.events.send(event);
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    })
+}
+
+fn screencast_needs_page_socket(error: &RwError) -> bool {
+    // RwError::Cdp keeps the message but drops the -32000 code.
+    matches!(
+        error,
+        RwError::Cdp { message, .. }
+            if message.to_ascii_lowercase().contains("not attached to an active page")
+    )
+}
+
+fn page_socket_endpoint(browser_endpoint: &str, target_id: &str) -> RwResult<String> {
+    let (scheme, rest) = browser_endpoint.split_once("://").ok_or_else(|| {
+        RwError::InvalidInput(format!(
+            "browser endpoint is not a websocket URL: {browser_endpoint}"
+        ))
+    })?;
+    let authority = rest.split('/').next().unwrap_or_default();
+    if scheme.is_empty() || authority.is_empty() {
+        return Err(RwError::InvalidInput(format!(
+            "browser endpoint has no scheme or authority: {browser_endpoint}"
+        )));
+    }
+    Ok(format!("{scheme}://{authority}/devtools/page/{target_id}"))
 }
 
 #[cfg(test)]
@@ -53053,6 +53485,7 @@ mod native_console_record_tests {
             screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
             mouse_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
             fill_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
+            screencast: Mutex::new(None),
             default_timeouts: Mutex::new(DefaultTimeoutRegister::default()),
             lifecycle: Arc::new(CloseLifecycle::new()),
             target_closed: AtomicBool::new(false),

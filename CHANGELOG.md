@@ -53,6 +53,19 @@ All notable user-facing changes to Rustwright are documented in this file.
 - Hardened sync and async context creation rollback and close disposal retries.
 - Fixed `show-trace` and `trace` to decode percent-encoded `file:` URLs and to accept Windows drive-letter paths such as `C:\traces\run.zip` instead of rejecting them as remote URLs.
 
+## [0.3.2] - 2026-11-03
+
+### Added
+
+- Added `RustwrightPage::start_screencast`, `stop_screencast` and
+  `ack_screencast_frame`, with the same methods on `Page` and a
+  `PageEvent::ScreencastFrame` variant that carries the base64 JPEG payload,
+  its screencast session id and its metadata.
+- Chromium refuses `Page.startScreencast` on a flattened target session. The
+  page then opens a page-scoped socket at `/devtools/page/<targetId>` for
+  frames and acks, while commands stay on the page session. An engine that
+  accepts the session, such as Obscura 0.2.4, opens no second socket.
+
 ## [0.3.1] - 2026-11-03
 
 ### Added

@@ -568,6 +568,12 @@ pub enum PageEvent {
     Navigated {
         url: String,
     },
+    ScreencastFrame {
+        session_id: i64,
+        /// Base64 JPEG payload, still encoded.
+        data: String,
+        metadata: Value,
+    },
 }
 
 /// Pull-based page event subscription.
@@ -1101,6 +1107,26 @@ impl Page {
         self.inner.set_input_files(selector, paths)
     }
 
+    /// Start a JPEG screencast for this page.
+    pub fn start_screencast(&self, quality: u8, max_width: u32, max_height: u32) -> Result<()> {
+        self.inner.start_screencast(quality, max_width, max_height)
+    }
+
+    /// Stop the active screencast.
+    pub fn stop_screencast(&self) -> Result<()> {
+        self.inner.stop_screencast()
+    }
+
+    /// Acknowledge one received frame so the engine sends the next.
+    pub fn ack_screencast_frame(&self, session_id: i64) -> Result<()> {
+        self.inner.ack_screencast_frame(session_id)
+    }
+
+    /// Whether the active screencast uses the page-scoped fallback socket.
+    pub fn screencast_uses_page_socket(&self) -> bool {
+        self.inner.screencast_uses_page_socket()
+    }
+
     /// Focus the element and type through Chromium's native input domain.
     pub fn type_text(&self, selector: &str, text: &str, delay: Option<Duration>) -> Result<()> {
         self.type_text_with_cancel(selector, text, delay, None)
@@ -1526,6 +1552,15 @@ fn map_page_event(event: rustwright_core::RustwrightPageEvent) -> PageEvent {
         rustwright_core::RustwrightPageEvent::PageCrashed => PageEvent::PageCrashed,
         rustwright_core::RustwrightPageEvent::Closed => PageEvent::Closed,
         rustwright_core::RustwrightPageEvent::Navigated { url } => PageEvent::Navigated { url },
+        rustwright_core::RustwrightPageEvent::ScreencastFrame {
+            session_id,
+            data,
+            metadata,
+        } => PageEvent::ScreencastFrame {
+            session_id,
+            data,
+            metadata,
+        },
     }
 }
 
@@ -1655,6 +1690,7 @@ mod tests {
                 PageEvent::PageCrashed => "crashed",
                 PageEvent::Closed => "closed",
                 PageEvent::Navigated { url: _ } => "navigated",
+                PageEvent::ScreencastFrame { .. } => "screencastframe",
             }
         }
 
