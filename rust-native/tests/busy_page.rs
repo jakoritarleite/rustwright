@@ -73,6 +73,8 @@ fn actions_on_a_page_that_never_settles_do_not_hang() {
         eprintln!("skipping busy page test: Chromium executable unavailable");
         return;
     }
+    // One taken out of order fails here, whether or not two threads meet over it.
+    std::env::set_var("RUSTWRIGHT_CHECK_LOCK_ORDER", "1");
     let addr = start_server();
     let (action_tx, action_rx) = mpsc::channel();
     // On a thread of its own: an action that hangs takes its caller with it.

@@ -5,8 +5,12 @@
 //! opposite orders can wait on each other forever, so there is one order, and
 //! [`OrderedMutex`] holds every thread to it: a thread may only take a lock
 //! whose rank is greater than that of every ordered lock it already holds.
-//! In debug builds a lock taken out of order panics before it can block. In
-//! release builds the check compiles away.
+//!
+//! The crate's own tests, and a debug build run with
+//! `RUSTWRIGHT_CHECK_LOCK_ORDER=1`, panic before a lock taken out of order can
+//! block. Nobody else does: the two threads may never meet, while a panic
+//! surely ends whatever the caller was at. In release builds the check compiles
+//! away.
 //!
 //! No ordered lock may be held across an `.await`, and none may be taken by a
 //! `Drop` that can run while another is held.
@@ -91,6 +95,11 @@ use checked::HeldRank;
 #[cfg(debug_assertions)]
 mod checked {
     use std::cell::RefCell;
+    use std::ffi::OsStr;
+    use std::sync::OnceLock;
+
+    /// Set by the tests that are to fail on a lock taken out of order.
+    const CHECK_VARIABLE: &str = "RUSTWRIGHT_CHECK_LOCK_ORDER";
 
     thread_local! {
         static HELD: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -99,9 +108,28 @@ mod checked {
     /// One ordered lock held by this thread, for as long as this lives.
     pub(super) struct HeldRank(u8);
 
+    /// What the variable says, if it is set.
+    pub(super) fn asked_for(value: Option<&OsStr>) -> bool {
+        value.is_some_and(|value| !value.is_empty() && value != "0")
+    }
+
+    fn is_checked() -> bool {
+        static CHECKED: OnceLock<bool> = OnceLock::new();
+        *CHECKED
+            .get_or_init(|| cfg!(test) || asked_for(std::env::var_os(CHECK_VARIABLE).as_deref()))
+    }
+
     impl HeldRank {
         #[track_caller]
         pub(super) fn take(rank: u8) -> Self {
+            Self::take_checked(rank, is_checked())
+        }
+
+        #[track_caller]
+        pub(super) fn take_checked(rank: u8, check: bool) -> Self {
+            if !check {
+                return Self(rank);
+            }
             let caller = std::panic::Location::caller();
             let _ = HELD.try_with(|held| {
                 let innermost = held.borrow().iter().copied().max();
@@ -174,6 +202,18 @@ mod tests {
         let lock = OrderedMutex::<_, 1>::new(());
         let _first = lock.lock().unwrap();
         let _second = lock.lock();
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn only_those_who_ask_are_held_to_the_order() {
+        let holding = checked::HeldRank::take_checked(2, false);
+        drop(checked::HeldRank::take_checked(1, false));
+        drop(holding);
+        assert!(!checked::asked_for(None));
+        assert!(!checked::asked_for(Some("".as_ref())));
+        assert!(!checked::asked_for(Some("0".as_ref())));
+        assert!(checked::asked_for(Some("1".as_ref())));
     }
 
     #[test]

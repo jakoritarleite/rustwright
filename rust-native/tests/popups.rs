@@ -123,6 +123,7 @@ fn launch(options: LaunchOptions) -> Option<Browser> {
         eprintln!("skipping pop-up test: Chromium executable unavailable");
         return None;
     }
+    std::env::set_var("RUSTWRIGHT_CHECK_LOCK_ORDER", "1");
     Some(chromium().launch(options).expect("launch browser"))
 }
 
