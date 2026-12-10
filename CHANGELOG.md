@@ -49,6 +49,8 @@ All notable user-facing changes to Rustwright are documented in this file.
 
 ### Fixed
 
+- Fixed a deadlock that could hang an action forever on a page that was
+  navigating or loading as an element was looked up on it.
 - Fixed native drag-and-drop to stop dispatching trailing pointer and mouse release events after a completed drop.
 - Hardened sync and async context creation rollback and close disposal retries.
 - Fixed `show-trace` and `trace` to decode percent-encoded `file:` URLs and to accept Windows drive-letter paths such as `C:\traces\run.zip` instead of rejecting them as remote URLs.

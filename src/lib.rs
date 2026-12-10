@@ -450,7 +450,6 @@ struct PendingCommandGuard {
     pending: CdpPendingMap,
     outstanding: CdpOutstandingMap,
     traffic_log: Arc<Mutex<CdpTrafficLog>>,
-    retention_gate: Arc<CdpRetentionGate>,
 }
 
 struct QueuedCdpCommand {
@@ -497,34 +496,30 @@ impl PendingCommandGuard {
         pending: &CdpPendingMap,
         outstanding: &CdpOutstandingMap,
         traffic_log: &Arc<Mutex<CdpTrafficLog>>,
-        retention_gate: &Arc<CdpRetentionGate>,
     ) -> Self {
         Self {
             id,
             pending: Arc::clone(pending),
             outstanding: Arc::clone(outstanding),
             traffic_log: Arc::clone(traffic_log),
-            retention_gate: Arc::clone(retention_gate),
         }
     }
 }
 
 impl Drop for PendingCommandGuard {
+    // Runs wherever the command is let go of, which may be under the retention
+    // gate, so it must not take it.
     fn drop(&mut self) {
-        let Some(_retention_guard) = self.retention_gate.lock_for_write() else {
-            self.pending.lock().unwrap().remove(&self.id);
-            self.outstanding.lock().unwrap().remove(&self.id);
+        // Whoever removes the pending entry owns the outstanding one too.
+        if self.pending.lock().unwrap().remove(&self.id).is_none() {
             return;
-        };
-        let was_pending = self.pending.lock().unwrap().remove(&self.id).is_some();
+        }
         let outstanding = self.outstanding.lock().unwrap().remove(&self.id);
-        if was_pending {
-            if let Some(outstanding) = outstanding {
-                self.traffic_log
-                    .lock()
-                    .unwrap()
-                    .push(outstanding.traffic_entry("abandoned-without-response"));
-            }
+        if let Some(outstanding) = outstanding {
+            self.traffic_log
+                .lock()
+                .unwrap()
+                .push(outstanding.traffic_entry("abandoned-without-response"));
         }
     }
 }
@@ -16681,13 +16676,143 @@ return this.dataset.mainWorldOverride === "observed";
     }
 
     #[test]
+    fn navigation_locks_are_taken_in_one_order_by_every_thread() {
+        const ROUNDS: u64 = 400;
+        let mut harness = navigation_test_harness(4096);
+        warm_main_frame_cache(&harness.page);
+        start_page_frame_cache_tracking_without_listener(&harness.page, 0, "page-session");
+
+        // Each on a thread of its own, so that this one can tell of any that stop.
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel::<()>();
+
+        // The page's listener: live events, and the progress made through them.
+        let (page, events) = (Arc::clone(&harness.page), harness.events.clone());
+        let (pending, event_log) = (Arc::clone(&harness.pending), Arc::clone(&harness.event_log));
+        let tx = finished_tx.clone();
+        std::thread::spawn(move || {
+            for round in 0..ROUNDS {
+                let sequence = event_log.lock().unwrap().cursor();
+                dispatch_cdp_payload(
+                    json!({
+                        "sessionId": "page-session",
+                        "method": "Page.frameNavigated",
+                        "params": {
+                            "frame": {
+                                "id": "main-frame",
+                                "loaderId": format!("loader-{round}"),
+                                "url": "https://example.test/",
+                            }
+                        }
+                    }),
+                    Arc::clone(&pending),
+                    events.clone(),
+                    Arc::clone(&event_log),
+                );
+                for sequence in sequence.saturating_sub(1)..=sequence {
+                    advance_contiguous_progress_after_live_event(&page, sequence);
+                }
+            }
+            let _ = tx.send(());
+        });
+
+        // A caller finding an element.
+        let page = Arc::clone(&harness.page);
+        let tx = finished_tx.clone();
+        std::thread::spawn(move || {
+            for _ in 0..ROUNDS * 4 {
+                reconcile_frame_cache_invalidations(&page);
+            }
+            let _ = tx.send(());
+        });
+
+        // A request of the page's main document.
+        let page = Arc::clone(&harness.page);
+        let tx = finished_tx.clone();
+        std::thread::spawn(move || {
+            for round in 0..ROUNDS * 4 {
+                record_page_observation_event(
+                    &page,
+                    &json!({
+                        "sessionId": "page-session",
+                        "method": "Network.requestWillBeSent",
+                        "params": {
+                            "type": "Document",
+                            "frameId": "main-frame",
+                            "loaderId": format!("loader-{round}"),
+                            "requestId": format!("request-{round}"),
+                            "request": { "url": "https://example.test/", "method": "GET" },
+                        }
+                    }),
+                );
+            }
+            let _ = tx.send(());
+        });
+
+        // A caller reading the frame tree.
+        let page = Arc::clone(&harness.page);
+        let tx = finished_tx.clone();
+        std::thread::spawn(move || {
+            let browser = Arc::clone(&page.browser);
+            browser.block_on_raw(async {
+                for _ in 0..ROUNDS {
+                    let _ = refresh_frame_tree_session_locked(
+                        &page,
+                        "page-session",
+                        0,
+                        Duration::from_secs(5),
+                    )
+                    .await;
+                }
+            });
+            let _ = tx.send(());
+        });
+        std::thread::spawn(move || {
+            while let Some(CdpOutgoing::Text { payload, .. }) = harness.write_rx.blocking_recv() {
+                let command: Value = serde_json::from_str(&payload).unwrap();
+                assert_eq!(command["method"], "Page.getFrameTree");
+                harness.reply(
+                    &command,
+                    json!({
+                        "frameTree": {
+                            "frame": { "id": "main-frame", "url": "https://example.test/" }
+                        }
+                    }),
+                );
+            }
+        });
+
+        for _ in 0..4 {
+            finished_rx
+                .recv_timeout(Duration::from_secs(60))
+                .expect("a thread waits on a lock held by one that waits on it");
+        }
+    }
+
+    #[test]
+    fn a_command_let_go_of_under_the_retention_gate_does_not_wait_for_it() {
+        let harness = navigation_test_harness(8);
+        let client = Arc::clone(&harness.page.browser.client);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let command = enqueue_focus_emulation(&client, "page-session", Duration::from_secs(5))
+                .expect("queued");
+            let retention_gate = client.retention_gate();
+            let retention_guard = retention_gate.lock_for_write();
+            drop(command);
+            drop(retention_guard);
+            done_tx.send(client.pending_command_count()).unwrap();
+        });
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(10)), Ok(0));
+    }
+
+    #[test]
     fn sequence_gate_rejects_navigation_at_or_below_pruned_low_water_mark() {
         let harness = navigation_test_harness(8);
         let before = navigation_observation_snapshot(&harness.page);
         {
             let mut navigation_transition = harness.page.navigation_transition_lock.lock().unwrap();
             navigation_transition.advance_reconciled(11);
-            prune_page_navigation_epochs_to_contiguous_progress(
+            prune_page_navigation_epochs_to_contiguous_progress_locked(
                 &harness.page,
                 &navigation_transition,
             );
@@ -26583,6 +26708,7 @@ fn diagnostic_atom(value: &str) -> String {
 struct CdpTrafficLog {
     entries: VecDeque<CdpTrafficEntry>,
     last_page_navigate: HashMap<String, (u64, bool, Instant)>,
+    closed: bool,
 }
 
 impl CdpTrafficLog {
@@ -26590,10 +26716,14 @@ impl CdpTrafficLog {
         Self {
             entries: VecDeque::with_capacity(CDP_DIAGNOSTIC_TRAFFIC_LIMIT),
             last_page_navigate: HashMap::new(),
+            closed: false,
         }
     }
 
     fn push(&mut self, entry: CdpTrafficEntry) {
+        if self.closed {
+            return;
+        }
         if entry.method == "Page.navigate" {
             if let (Some(id), Some(session_id)) = (entry.id, entry.session_id.as_ref()) {
                 if entry.direction == "inbound"
@@ -26635,6 +26765,7 @@ impl CdpTrafficLog {
         self.entries.iter().cloned().collect()
     }
     fn clear_for_close(&mut self) {
+        self.closed = true;
         self.entries = VecDeque::new();
         self.last_page_navigate = HashMap::new();
     }
@@ -28813,13 +28944,8 @@ impl CdpClient {
                 write_state: Arc::new(CdpWriteState::new()),
             },
         );
-        let pending_guard = PendingCommandGuard::new(
-            id,
-            &self.pending,
-            &self.outstanding,
-            &self.traffic_log,
-            &retention_gate,
-        );
+        let pending_guard =
+            PendingCommandGuard::new(id, &self.pending, &self.outstanding, &self.traffic_log);
 
         let mut payload = json!({
             "id": id,
@@ -28951,13 +29077,8 @@ impl CdpClient {
                 write_state,
             },
         );
-        let _pending_guard = PendingCommandGuard::new(
-            id,
-            &self.pending,
-            &self.outstanding,
-            &self.traffic_log,
-            &retention_gate,
-        );
+        let _pending_guard =
+            PendingCommandGuard::new(id, &self.pending, &self.outstanding, &self.traffic_log);
 
         let mut payload = json!({
             "id": id,
@@ -29033,13 +29154,8 @@ impl CdpClient {
                 write_state: Arc::new(CdpWriteState::new()),
             },
         );
-        let _pending_guard = PendingCommandGuard::new(
-            id,
-            &self.pending,
-            &self.outstanding,
-            &self.traffic_log,
-            &retention_gate,
-        );
+        let _pending_guard =
+            PendingCommandGuard::new(id, &self.pending, &self.outstanding, &self.traffic_log);
 
         let payload = if let Some(session_id_json) = &session_id_json {
             format!(
@@ -29112,13 +29228,8 @@ impl CdpClient {
                     write_state: Arc::new(CdpWriteState::new()),
                 },
             );
-            let pending_guard = PendingCommandGuard::new(
-                id,
-                &self.pending,
-                &self.outstanding,
-                &self.traffic_log,
-                &retention_gate,
-            );
+            let pending_guard =
+                PendingCommandGuard::new(id, &self.pending, &self.outstanding, &self.traffic_log);
 
             let payload = if let Some(session_id_json) = &session_id_json {
                 format!(
@@ -29417,7 +29528,8 @@ impl AttachedPageRegistry {
         let should_remove = entries.get(target_id).is_some_and(|entry| {
             entry.generation == generation
                 && Arc::strong_count(attach_lock) == 1
-                && entry.page.upgrade().is_none()
+                // Not `upgrade`: dropping the last handle here would take this lock again.
+                && entry.page.strong_count() == 0
                 && Weak::ptr_eq(&entry.attach_lock, &Arc::downgrade(attach_lock))
         });
         if should_remove {
@@ -29440,21 +29552,23 @@ impl AttachedPageRegistry {
     }
 
     fn diagnostic_snapshot(&self) -> (Vec<AttachedPageDiagnostic>, usize) {
-        let mut pages = self
+        // Collected first: dropping the last handle to a page takes this lock again.
+        let attached = self
             .entries
             .lock()
             .unwrap()
+            .values()
+            .filter_map(|entry| entry.page.upgrade())
+            .collect::<Vec<_>>();
+        let mut pages = attached
             .iter()
-            .filter_map(|(target_id, entry)| {
-                let page = entry.page.upgrade()?;
-                Some(AttachedPageDiagnostic {
-                    target_id: target_id.clone(),
-                    session_id: page.session_id.clone(),
-                    context_id: page.context_id.clone(),
-                    closed: page.lifecycle.is_closing_or_closed()
-                        || page.target_closed.load(Ordering::SeqCst),
-                    crashed: page.crashed.load(Ordering::SeqCst),
-                })
+            .map(|page| AttachedPageDiagnostic {
+                target_id: page.target_id.clone(),
+                session_id: page.session_id.clone(),
+                context_id: page.context_id.clone(),
+                closed: page.lifecycle.is_closing_or_closed()
+                    || page.target_closed.load(Ordering::SeqCst),
+                crashed: page.crashed.load(Ordering::SeqCst),
             })
             .collect::<Vec<_>>();
         pages.sort_by(|left, right| left.target_id.cmp(&right.target_id));
@@ -30509,8 +30623,10 @@ impl PageInner {
             .store(false, Ordering::SeqCst);
     }
 
+    // Runs as the page is dropped, which may be under another lock. Nothing
+    // else can reach the page by then, so it needs no retention gate.
     fn close_in_background(&self) {
-        self.clear_worker_resume_handoffs();
+        self.clear_worker_resume_handoffs_locked();
         self.abort_iframe_setup_tasks();
         if !self.close_target_on_drop.swap(false, Ordering::SeqCst)
             || self.lifecycle.is_closing_or_closed()
@@ -51957,9 +52073,11 @@ fn listener_sequence_has_gap(page: &PageInner, sequence: u64) -> bool {
 }
 
 fn advance_contiguous_progress_after_live_event(page: &PageInner, sequence: u64) {
+    let retention_gate = page.browser.client.retention_gate();
+    let retention_guard = retention_gate.lock_for_write();
     let mut navigation_transition = page.navigation_transition_lock.lock().unwrap();
-    if navigation_transition.advance_live(sequence) {
-        prune_page_navigation_epochs_to_contiguous_progress(page, &navigation_transition);
+    if navigation_transition.advance_live(sequence) && retention_guard.is_some() {
+        prune_page_navigation_epochs_to_contiguous_progress_locked(page, &navigation_transition);
     }
 }
 
@@ -52448,6 +52566,15 @@ fn record_accepted_navigation_observation(
     let Some(_retention_guard) = retention_gate.lock_for_write() else {
         return;
     };
+    record_accepted_navigation_observation_locked(page, observation, event_sequence);
+}
+
+// Callers hold the retention gate.
+fn record_accepted_navigation_observation_locked(
+    page: &PageInner,
+    observation: AcceptedNavigationObservation,
+    event_sequence: Option<u64>,
+) {
     if page.lifecycle.is_closing_or_closed() || page.target_closed.load(Ordering::SeqCst) {
         return;
     }
@@ -52478,14 +52605,11 @@ fn record_accepted_navigation_observation(
     }
 }
 
-fn prune_page_navigation_epochs_to_contiguous_progress(
+// Callers hold the retention gate.
+fn prune_page_navigation_epochs_to_contiguous_progress_locked(
     page: &PageInner,
     navigation_transition: &NavigationTransitionState,
 ) {
-    let retention_gate = page.browser.client.retention_gate();
-    let Some(_retention_guard) = retention_gate.lock_for_write() else {
-        return;
-    };
     if page.lifecycle.is_closing_or_closed() || page.target_closed.load(Ordering::SeqCst) {
         return;
     }
@@ -54324,7 +54448,8 @@ fn reconcile_frame_cache_invalidations_locked(
     reconciliation
 }
 
-fn record_reconciled_navigation_observations(
+// Callers hold the retention gate.
+fn record_reconciled_navigation_observations_locked(
     page: &PageInner,
     observations: Vec<AcceptedNavigationObservationAtSequence>,
 ) {
@@ -54335,7 +54460,7 @@ fn record_reconciled_navigation_observations(
             "reconciled navigation observations must remain in event sequence order"
         );
         previous_sequence = Some(observation.sequence);
-        record_accepted_navigation_observation(
+        record_accepted_navigation_observation_locked(
             page,
             observation.observation,
             Some(observation.sequence),
@@ -54386,9 +54511,11 @@ fn reconcile_frame_cache_invalidations_impl_with_hook(
 ) {
     // Serializing gate commit through post-lock observation prevents a newer
     // live navigation from overtaking a replayed observation. The same guard
-    // owns the one contiguous progress watermark.
+    // owns the one contiguous progress watermark. The retention gate is taken
+    // before it and kept until after it, like everywhere else: to take the gate
+    // again in between would be to wait on a thread that waits on this one.
     let retention_gate = page.browser.client.retention_gate();
-    let Some(_retention_guard) = retention_gate.lock_for_write() else {
+    let Some(retention_guard) = retention_gate.lock_for_write() else {
         return;
     };
     if page.lifecycle.is_closing_or_closed() || page.target_closed.load(Ordering::SeqCst) {
@@ -54426,25 +54553,25 @@ fn reconcile_frame_cache_invalidations_impl_with_hook(
         }
         (reconciliation, unknown_gap_boundary)
     };
-    drop(_retention_guard);
     for sequence in reconciliation.unreplayable_sequences.iter().copied() {
-        reset_page_history_after_unreplayable(page, sequence);
+        reset_page_history_after_unreplayable_locked(page, sequence);
     }
     if let Some(sequence) = unknown_gap_boundary {
         // The bounded log can no longer replay every uncovered listener event.
         // Place the conservative boundary immediately before the oldest
         // retained event so that event and all later observations are not
         // attributed to the document from before the unknown gap.
-        record_accepted_navigation_observation(
+        record_accepted_navigation_observation_locked(
             page,
             AcceptedNavigationObservation::Document { loader_id: None },
             Some(sequence),
         );
     }
     let replay_cursor = reconciliation.replay_cursor;
-    record_reconciled_navigation_observations(page, reconciliation.navigation_observations);
+    record_reconciled_navigation_observations_locked(page, reconciliation.navigation_observations);
     navigation_transition.advance_reconciled(replay_cursor);
     drop(navigation_transition);
+    drop(retention_guard);
     record_replayed_page_observations(page, reconciliation.replayed_page_observations);
     if listener_gap {
         advance_observation_event_cursor(page, replay_cursor);
@@ -54594,11 +54721,12 @@ async fn refresh_frame_tree_session_locked(
         return Ok(());
     }
 
-    // Commit lock order is event_log -> main_frame_id -> frame_state. Holding
-    // event_log prevents a transport event from being inserted between the
-    // cursor barrier and the generation/registration recheck.
+    // Commit lock order is retention gate -> navigation_transition -> event_log
+    // -> main_frame_id -> frame_state. Holding event_log prevents a transport
+    // event from being inserted between the cursor barrier and the
+    // generation/registration recheck.
     let retention_gate = page.browser.client.retention_gate();
-    let Some(_retention_guard) = retention_gate.lock_for_write() else {
+    let Some(retention_guard) = retention_gate.lock_for_write() else {
         return Ok(());
     };
     if page.lifecycle.is_closing_or_closed() || page.target_closed.load(Ordering::SeqCst) {
@@ -54639,9 +54767,9 @@ async fn refresh_frame_tree_session_locked(
         };
         (reconciliation, authoritative_effects)
     };
-    drop(_retention_guard);
-    record_reconciled_navigation_observations(page, reconciliation.navigation_observations);
+    record_reconciled_navigation_observations_locked(page, reconciliation.navigation_observations);
     drop(navigation_transition);
+    drop(retention_guard);
     page.iframe_setup_tasks.abort_generations(
         reconciliation
             .removed_setup_generations
