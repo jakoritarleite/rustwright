@@ -17064,6 +17064,71 @@ return this.dataset.mainWorldOverride === "observed";
     }
 
     #[test]
+    fn a_navigation_only_the_network_accepts_does_no_harm() {
+        let harness = navigation_test_harness(8);
+        let mut console = harness.page.console_records.lock().unwrap();
+        assert!(console.record_navigation(Some(20), 1));
+        drop(console);
+        record_accepted_navigation_observation(
+            &harness.page,
+            AcceptedNavigationObservation::Document { loader_id: None },
+            Some(15),
+        );
+        harness
+            .page
+            .main_frame_id
+            .lock()
+            .unwrap()
+            .replace("main-frame".to_string());
+        record_page_observation_event(
+            &harness.page,
+            &json!({
+                "method": "Network.requestWillBeSent",
+                "sessionId": "page-session",
+                "params": { "type": "Document", "frameId": "main-frame", "loaderId": "loader" },
+                "__rustwright_cdp_event_seq": 16,
+            }),
+        );
+    }
+
+    #[test]
+    fn a_panic_under_the_retention_gate_does_not_shut_it() {
+        let gate = CdpRetentionGate::new();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = gate.lock_for_write();
+            panic!("under the gate");
+        }));
+        assert!(gate.lock_for_write().is_some());
+        drop(gate.lock_for_release());
+        gate.disable();
+        assert!(gate.lock_for_write().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_connection_whose_reader_panics_is_lost() {
+        use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
+
+        let (ours, theirs) = tokio::io::duplex(4096);
+        let ours = WebSocketStream::from_raw_socket(ours, Role::Client, None).await;
+        let mut theirs = WebSocketStream::from_raw_socket(theirs, Role::Server, None).await;
+        let client = CdpClient::from_websocket_stream(ours, false).await.unwrap();
+        let pending = Arc::clone(&client.pending);
+        let _ = std::panic::catch_unwind(move || {
+            let _guard = pending.lock();
+            panic!("so that the reader does");
+        });
+        theirs
+            .send(Message::Text(r#"{"id":1,"result":{}}"#.into()))
+            .await
+            .unwrap();
+        wait_until("the connection is thought to be there", || {
+            !client.is_connected()
+        })
+        .await;
+        assert!(!*client.alive_tx.subscribe().borrow());
+    }
+
+    #[test]
     fn a_command_let_go_of_under_the_retention_gate_does_not_wait_for_it() {
         let harness = navigation_test_harness(8);
         let client = Arc::clone(&harness.page.browser.client);
@@ -28057,15 +28122,20 @@ impl CdpRetentionGate {
     }
 
     fn lock_for_write(&self) -> Option<OrderedMutexGuard<'_, ()>> {
-        let guard = self.write_lock.lock().unwrap();
+        let guard = self.lock_for_release();
         self.enabled.load(Ordering::SeqCst).then_some(guard)
     }
+
+    // It guards no value of its own that a panic could leave half written, and
+    // the connection is lost if its reader cannot take it.
     fn lock_for_release(&self) -> OrderedMutexGuard<'_, ()> {
-        self.write_lock.lock().unwrap()
+        self.write_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn disable(&self) {
-        let _guard = self.write_lock.lock().unwrap();
+        let _guard = self.lock_for_release();
         self.enabled.store(false, Ordering::SeqCst);
     }
 
@@ -28578,6 +28648,19 @@ fn dispatch_cdp_payload(
     );
 }
 
+/// Marks the connection lost however its reader ends, even in a panic.
+struct CdpReaderGuard {
+    alive: Arc<AtomicBool>,
+    alive_tx: watch::Sender<bool>,
+}
+
+impl Drop for CdpReaderGuard {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::SeqCst);
+        self.alive_tx.send_replace(false);
+    }
+}
+
 fn close_pending_cdp_commands(
     pending: CdpPendingMap,
     outstanding: CdpOutstandingMap,
@@ -28931,10 +29014,12 @@ impl CdpClient {
         spawn_serializer_release_pump(serializer_release_rx, write_tx.clone());
         let alive = Arc::new(AtomicBool::new(true));
         let alive_writer = Arc::clone(&alive);
-        let alive_reader = Arc::clone(&alive);
         let (alive_tx, _) = watch::channel(true);
         let alive_tx_writer = alive_tx.clone();
-        let alive_tx_reader = alive_tx.clone();
+        let guard = CdpReaderGuard {
+            alive: Arc::clone(&alive),
+            alive_tx: alive_tx.clone(),
+        };
 
         tokio::spawn(async move {
             while let Some(message) = write_rx.recv().await {
@@ -29010,8 +29095,7 @@ impl CdpClient {
                     playwright_like_first_reply_reader.as_deref(),
                 );
             }
-            alive_reader.store(false, Ordering::SeqCst);
-            alive_tx_reader.send_replace(false);
+            drop(guard);
             close_pending_cdp_commands(
                 pending_reader,
                 outstanding_reader,
@@ -29066,10 +29150,12 @@ impl CdpClient {
         spawn_serializer_release_pump(serializer_release_rx, write_tx.clone());
         let alive = Arc::new(AtomicBool::new(true));
         let alive_writer = Arc::clone(&alive);
-        let alive_dispatcher = Arc::clone(&alive);
         let (alive_tx, _) = watch::channel(true);
         let alive_tx_writer = alive_tx.clone();
-        let alive_tx_dispatcher = alive_tx.clone();
+        let guard = CdpReaderGuard {
+            alive: Arc::clone(&alive),
+            alive_tx: alive_tx.clone(),
+        };
 
         tokio::task::spawn_blocking(move || {
             while let Some(message) = write_rx.blocking_recv() {
@@ -29159,8 +29245,7 @@ impl CdpClient {
                     None,
                 );
             }
-            alive_dispatcher.store(false, Ordering::SeqCst);
-            alive_tx_dispatcher.send_replace(false);
+            drop(guard);
             close_pending_cdp_commands(
                 pending_dispatcher,
                 outstanding_dispatcher,
@@ -53260,14 +53345,11 @@ fn record_accepted_navigation_observation_locked(
         };
         (transition, network.navigation_epoch)
     };
-    if let NavigationEpochTransition::Accepted { advanced } = transition {
-        let accepted = page
-            .console_records
+    if let NavigationEpochTransition::Accepted { .. } = transition {
+        page.console_records
             .lock()
             .unwrap()
             .record_navigation(event_sequence, epoch);
-        debug_assert!(accepted);
-        let _ = advanced;
     }
 }
 
@@ -53904,12 +53986,10 @@ fn record_page_observation_event_with_ownership(
                 (transition, network.navigation_epoch)
             };
             if let NavigationEpochTransition::Accepted { .. } = transition {
-                let accepted = page
-                    .console_records
+                page.console_records
                     .lock()
                     .unwrap()
                     .record_navigation(event_sequence, epoch);
-                debug_assert!(accepted);
                 accepted_document_navigation_epoch = Some(epoch);
             }
         }
