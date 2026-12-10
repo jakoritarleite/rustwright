@@ -16817,6 +16817,127 @@ return this.dataset.mainWorldOverride === "observed";
         }
     }
 
+    /// Emits the event, and then more than the connection keeps before anybody
+    /// gets to see any of it.
+    fn emit_before_storm(harness: &NavigationTestHarness, event: Value) {
+        let runtime = &harness.page.browser.runtime;
+        let workers = runtime.metrics().num_workers();
+        let held = Arc::new(std::sync::Barrier::new(workers + 1));
+        for _ in 0..workers {
+            let held = Arc::clone(&held);
+            runtime.spawn(async move {
+                held.wait();
+                held.wait();
+            });
+        }
+        held.wait();
+        harness.emit(event);
+        for index in 0..=CDP_EVENT_LOG_LIMIT {
+            harness.emit(json!({ "method": "Test.storm", "params": { "index": index } }));
+        }
+        held.wait();
+    }
+
+    #[tokio::test]
+    async fn a_target_attached_as_events_storm_by_goes_on() {
+        let mut harness = navigation_test_harness(8);
+        let browser = Arc::clone(&harness.page.browser);
+        spawn_attached_target_listener(&browser, AttachedTargets::new(&browser.client));
+        let attached = json!({
+            "method": "Target.attachedToTarget",
+            "params": {
+                "sessionId": "new-session",
+                "targetInfo": { "targetId": "new-target", "type": "page" },
+                "waitingForDebugger": true,
+            }
+        });
+        emit_before_storm(&harness, attached);
+        let resume = tokio::time::timeout(
+            Duration::from_secs(5),
+            harness.next_command("Runtime.runIfWaitingForDebugger"),
+        )
+        .await
+        .expect("the target waits forever");
+        assert_eq!(resume["sessionId"], "new-session");
+    }
+
+    #[tokio::test]
+    async fn a_popup_that_closes_as_events_storm_by_is_let_go_of() {
+        let mut harness = navigation_test_harness(8);
+        let browser = Arc::clone(&harness.page.browser);
+        register_test_page(&harness.page);
+        spawn_attached_target_listener(&browser, AttachedTargets::new(&browser.client));
+        open_test_popup(&mut harness, "popup").await;
+
+        let closed = json!({
+            "method": "Target.detachedFromTarget",
+            "params": { "sessionId": "popup-session", "targetId": "popup" }
+        });
+        emit_before_storm(&harness, closed);
+        wait_until("the pop-up is still kept", || {
+            test_popups(&harness.page).is_empty()
+        })
+        .await;
+    }
+
+    async fn wait_until(otherwise: &str, done: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{otherwise}"));
+    }
+
+    fn register_test_page(page: &Arc<PageInner>) {
+        let registry = &page.browser.attached_pages;
+        let AttachedPageReservation::Attach {
+            generation,
+            attach_lock,
+        } = registry.reserve(&page.target_id)
+        else {
+            panic!("nobody has attached to the page yet");
+        };
+        registry.register(&page.target_id, page, generation, &attach_lock);
+    }
+
+    fn test_popups(page: &PageInner) -> Vec<String> {
+        let open = page.popups.open.lock().unwrap();
+        open.iter().map(|popup| popup.target_id.clone()).collect()
+    }
+
+    /// A pop-up of the test's page, of which every command is answered.
+    async fn open_test_popup(harness: &mut NavigationTestHarness, target_id: &str) {
+        let opener = harness.page.target_id.clone();
+        harness.emit(json!({
+            "method": "Target.attachedToTarget",
+            "params": {
+                "sessionId": format!("{target_id}-session"),
+                "targetInfo": { "targetId": target_id, "type": "page", "openerId": opener },
+                "waitingForDebugger": true,
+            }
+        }));
+        answer_until_opened(harness, target_id).await;
+    }
+
+    async fn answer_until_opened(harness: &mut NavigationTestHarness, target_id: &str) {
+        let page = Arc::clone(&harness.page);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !test_popups(&page).iter().any(|popup| popup == target_id) {
+                let command = harness.next_command_any();
+                if let Ok(command) = tokio::time::timeout(Duration::from_millis(5), command).await {
+                    harness.reply(
+                        &command,
+                        json!({ "frameTree": { "frame": { "id": target_id } } }),
+                    );
+                }
+            }
+        })
+        .await
+        .expect("the pop-up never opens");
+    }
+
     #[tokio::test]
     async fn a_new_page_that_no_page_opened_goes_on_and_is_let_go_of() {
         let mut harness = navigation_test_harness(8);
@@ -16833,6 +16954,7 @@ return this.dataset.mainWorldOverride === "observed";
             Arc::clone(&browser),
             attached.clone(),
             true,
+            mpsc::unbounded_channel().1,
         ));
         let resume = harness
             .next_command("Runtime.runIfWaitingForDebugger")
@@ -16847,7 +16969,7 @@ return this.dataset.mainWorldOverride === "observed";
         // A caller attached to this one by itself, and goes on with it.
         let mut callers = attached;
         callers["params"]["waitingForDebugger"] = json!(false);
-        start_attached_target(browser, callers, true).await;
+        start_attached_target(browser, callers, true, mpsc::unbounded_channel().1).await;
         assert!(harness.write_rx.try_recv().is_err());
     }
 
@@ -26063,6 +26185,7 @@ return this.dataset.mainWorldOverride === "observed";
             action_dispatch_receipts: HashMap::new(),
             console_replay_windows: HashMap::new(),
             active_dialogs: HashMap::new(),
+            target_events: None,
             next_console_replay_cutoff_generation: 0,
         };
         let initial = json!({
@@ -27953,6 +28076,7 @@ struct CdpEventLog {
     console_replay_windows: HashMap<String, VecDeque<ConsoleReplayWindow>>,
     // Live dialogs must survive eviction until Chromium closes them.
     active_dialogs: HashMap<String, (u64, Value)>,
+    target_events: Option<mpsc::UnboundedSender<Value>>,
     next_console_replay_cutoff_generation: u64,
 }
 
@@ -27966,6 +28090,7 @@ impl CdpEventLog {
             action_dispatch_receipts: HashMap::new(),
             console_replay_windows: HashMap::new(),
             active_dialogs: HashMap::new(),
+            target_events: None,
             next_console_replay_cutoff_generation: 0,
         }
     }
@@ -28116,6 +28241,11 @@ impl CdpEventLog {
             }
             _ => {}
         }
+        if let Some(target_events) = &self.target_events {
+            if is_target_event(&event) {
+                let _ = target_events.send(event.clone());
+            }
+        }
         let (retained_event, retained_bytes) = compact_retained_cdp_event(event.clone());
         self.retained_bytes = self.retained_bytes.saturating_add(retained_bytes);
         self.events.push_back(CdpEventLogEntry {
@@ -28187,6 +28317,16 @@ impl CdpEventLog {
         self.action_dispatch_receipts = HashMap::new();
         self.console_replay_windows = HashMap::new();
         self.active_dialogs = HashMap::new();
+        self.target_events = None;
+    }
+
+    /// Every event from now on that a target waits for an answer to, or that
+    /// ends one, however many others come in between. One that is missed would
+    /// leave a target, and those that share its process, waiting forever.
+    fn watch_targets(&mut self) -> mpsc::UnboundedReceiver<Value> {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        self.target_events = Some(sender);
+        receiver
     }
 
     fn entries_since(&self, cursor: u64) -> Vec<(u64, Value)> {
@@ -28234,6 +28374,20 @@ impl CdpEventLog {
             .map(|entry| entry.sequence)
             .unwrap_or(self.next_seq)
     }
+}
+
+fn is_target_event(event: &Value) -> bool {
+    matches!(
+        event.get("method").and_then(Value::as_str),
+        Some(
+            "Target.attachedToTarget"
+                | "Target.detachedFromTarget"
+                | "Target.targetDestroyed"
+                | "Inspector.detached"
+                | "Page.javascriptDialogOpening"
+                | "Page.javascriptDialogClosed"
+        )
+    )
 }
 
 fn dispatch_cdp_payload_with_diagnostics(
@@ -55285,10 +55439,19 @@ async fn install_worker_stealth_defaults(client: &CdpClient, session_id: &str) -
 
 /// The targets Chromium attaches this connection to by itself, as they come.
 struct AttachedTargets {
-    events: broadcast::Receiver<Value>,
-    cursor: u64,
+    events: mpsc::UnboundedReceiver<Value>,
     /// Where those that were there already end.
     new_targets_cursor: u64,
+}
+
+impl AttachedTargets {
+    fn new(client: &CdpClient) -> Self {
+        let mut event_log = client.event_log.lock().unwrap();
+        Self {
+            events: event_log.watch_targets(),
+            new_targets_cursor: event_log.cursor(),
+        }
+    }
 }
 
 /// Has Chromium attach this connection to each new service worker and page, and
@@ -55307,7 +55470,7 @@ fn start_target_auto_attach_cancelable(
 ) -> RwResult<AttachedTargets> {
     let phase_started = startup_probe.map(|_| Instant::now());
     // Before the command, which attaches to what there is already.
-    let (events, cursor) = client.subscribe_with_cursor();
+    let mut targets = AttachedTargets::new(client);
     let result = runtime.block_on(cancelable(cancel, async {
         client
             .send(
@@ -55343,50 +55506,57 @@ fn start_target_auto_attach_cancelable(
         );
     }
     result?;
-    Ok(AttachedTargets {
-        events,
-        cursor,
-        new_targets_cursor: client.event_cursor(),
-    })
+    targets.new_targets_cursor = client.event_cursor();
+    Ok(targets)
 }
 
 fn spawn_attached_target_listener(browser: &Arc<BrowserInner>, targets: AttachedTargets) {
     let AttachedTargets {
         mut events,
-        mut cursor,
         new_targets_cursor,
     } = targets;
-    let client = Arc::clone(&browser.client);
     let browser_ref = Arc::downgrade(browser);
     browser.runtime.spawn(async move {
-        loop {
-            let received = match events.recv().await {
-                Ok(event) => vec![(cdp_event_sequence(&event).unwrap_or(cursor), event)],
-                // One that was missed may be waiting for leave to go on.
-                Err(broadcast::error::RecvError::Lagged(_)) => {
-                    client.event_log.lock().unwrap().entries_since(cursor)
-                }
-                Err(broadcast::error::RecvError::Closed) => break,
-            };
-            for (sequence, event) in received {
-                if sequence < cursor {
-                    continue;
-                }
-                cursor = sequence.saturating_add(1);
-                if event.get("method").and_then(Value::as_str) != Some("Target.attachedToTarget") {
-                    continue;
-                }
-                let Some(browser) = browser_ref.upgrade() else {
-                    return;
-                };
-                let is_new = sequence >= new_targets_cursor;
-                tokio::spawn(start_attached_target(browser, event, is_new));
+        // The sessions being seen to, each with the way to the task that does.
+        let mut attended = HashMap::<String, mpsc::UnboundedSender<Value>>::new();
+        while let Some(event) = events.recv().await {
+            if event.get("method").and_then(Value::as_str) != Some("Target.attachedToTarget") {
+                attended.retain(|session_id, task| {
+                    !concerns_session(&event, session_id) || task.send(event.clone()).is_ok()
+                });
+                continue;
             }
+            let Some(browser) = browser_ref.upgrade() else {
+                return;
+            };
+            let is_new =
+                cdp_event_sequence(&event).is_some_and(|sequence| sequence >= new_targets_cursor);
+            let (task, target_events) = mpsc::unbounded_channel();
+            if let Some(session_id) = event.pointer("/params/sessionId").and_then(Value::as_str) {
+                attended.retain(|_, task| !task.is_closed());
+                attended.insert(session_id.to_string(), task);
+            }
+            tokio::spawn(start_attached_target(browser, event, is_new, target_events));
         }
     });
 }
 
-async fn start_attached_target(browser: Arc<BrowserInner>, event: Value, is_new: bool) {
+/// Whether the event may be about the target behind the session.
+fn concerns_session(event: &Value, session_id: &str) -> bool {
+    let session = match event.get("method").and_then(Value::as_str) {
+        Some("Target.targetDestroyed") => return true,
+        Some("Target.detachedFromTarget") => event.pointer("/params/sessionId"),
+        _ => event.get("sessionId"),
+    };
+    session.and_then(Value::as_str) == Some(session_id)
+}
+
+async fn start_attached_target(
+    browser: Arc<BrowserInner>,
+    event: Value,
+    is_new: bool,
+    events: mpsc::UnboundedReceiver<Value>,
+) {
     let Some(session_id) = event.pointer("/params/sessionId").and_then(Value::as_str) else {
         return;
     };
@@ -55409,7 +55579,7 @@ async fn start_attached_target(browser: Arc<BrowserInner>, event: Value, is_new:
         .and_then(Value::as_str)
         .and_then(|opener_id| popup_opener(&browser, opener_id));
     if let Some(opener) = opener {
-        if adopt_popup(&browser, &opener, info, session_id)
+        if adopt_popup(&browser, &opener, info, session_id, events)
             .await
             .unwrap_or(false)
         {
@@ -55461,6 +55631,7 @@ async fn adopt_popup(
     opener: &Arc<PageInner>,
     info: &Value,
     session_id: &str,
+    mut events: mpsc::UnboundedReceiver<Value>,
 ) -> RwResult<bool> {
     let Some(target_id) = info.get("targetId").and_then(Value::as_str) else {
         return Ok(false);
@@ -55483,7 +55654,6 @@ async fn adopt_popup(
     else {
         return Ok(false);
     };
-    let mut events = browser.client.subscribe();
     // A dialog it opens as it starts would hold its start up too.
     let started = tokio::select! {
         started = tokio::time::timeout(
@@ -55636,18 +55806,13 @@ async fn attend_popup(
     target_id: &str,
     session_id: &str,
     page: Option<&Weak<PageInner>>,
-    events: &mut broadcast::Receiver<Value>,
+    events: &mut mpsc::UnboundedReceiver<Value>,
 ) -> PopupEnd {
     loop {
-        let event = match events.recv().await {
-            Ok(event) => Some(event),
-            Err(broadcast::error::RecvError::Lagged(_)) => None,
-            Err(broadcast::error::RecvError::Closed) => return PopupEnd::Closed,
+        let Some(event) = events.recv().await else {
+            return PopupEnd::Closed;
         };
-        if event
-            .as_ref()
-            .is_some_and(|event| is_target_close_event(target_id, session_id, event))
-        {
+        if is_target_close_event(target_id, session_id, &event) {
             return PopupEnd::Closed;
         }
         if let Some(page) = page {
@@ -55658,10 +55823,7 @@ async fn attend_popup(
                 continue;
             }
         }
-        // One that was missed may have opened a dialog.
-        if event.is_some_and(|event| {
-            event.get("method").and_then(Value::as_str) != Some("Page.javascriptDialogOpening")
-        }) {
+        if event.get("method").and_then(Value::as_str) != Some("Page.javascriptDialogOpening") {
             continue;
         }
         let accept = client
