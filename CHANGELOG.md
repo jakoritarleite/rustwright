@@ -59,6 +59,9 @@ All notable user-facing changes to Rustwright are documented in this file.
   navigating or loading as an element was looked up on it.
 - Fixed a page that opened a pop-up timing out on every later call. Chromium
   held the pop-up for a debugger to let it go on, and was never told to.
+- Fixed a navigation timing out 100 ms after its response when Chromium was
+  slow to report the response's headers, however long its timeout. Waiting for
+  `networkidle` no longer ends then either, or fails without a response.
 - Fixed native drag-and-drop to stop dispatching trailing pointer and mouse release events after a completed drop.
 - Hardened sync and async context creation rollback and close disposal retries.
 - Fixed `show-trace` and `trace` to decode percent-encoded `file:` URLs and to accept Windows drive-letter paths such as `C:\traces\run.zip` instead of rejecting them as remote URLs.

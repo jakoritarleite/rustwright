@@ -24056,6 +24056,173 @@ return this.dataset.mainWorldOverride === "observed";
         assert!(response.same_document);
     }
 
+    /// Answers a navigation, and promises headers that never come.
+    fn emit_navigation_response_without_extra_info(harness: &NavigationTestHarness) {
+        harness.emit(json!({
+            "sessionId": "page-session",
+            "method": "Network.responseReceived",
+            "params": {
+                "requestId": "request",
+                "loaderId": "loader",
+                "frameId": "frame-1",
+                "type": "Document",
+                "hasExtraInfo": true,
+                "response": { "url": "https://example.test/", "status": 200, "headers": {} },
+            }
+        }));
+    }
+
+    async fn wait_for_test_navigation(
+        client: &CdpClient,
+        events: &mut broadcast::Receiver<Value>,
+        event_cursor: u64,
+        state: &str,
+        timeout: Duration,
+    ) -> RwResult<NavigationWaitResult> {
+        wait_for_navigation(
+            client,
+            events,
+            event_cursor,
+            None,
+            "page-session",
+            state,
+            Some("frame-1"),
+            Some("loader"),
+            Some("https://example.test/"),
+            None,
+            false,
+            "Page.goto",
+            OperationDeadline::new(timeout),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn navigation_wait_outlasts_headers_that_never_come() {
+        let harness = navigation_test_harness(8);
+        let client = Arc::clone(&harness.page.browser.client);
+        let (mut events, event_cursor) = client.subscribe_with_cursor();
+        emit_navigation_response_without_extra_info(&harness);
+        let load = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            harness.emit(json!({
+                "sessionId": "page-session",
+                "method": "Page.loadEventFired",
+                "params": {}
+            }));
+        };
+        let wait = wait_for_test_navigation(
+            &client,
+            &mut events,
+            event_cursor,
+            "load",
+            Duration::from_secs(20),
+        );
+        let (result, ()) = tokio::join!(wait, load);
+        let response = result.expect("the page loaded").response.expect("response");
+        assert_eq!(response["status"], 200);
+    }
+
+    #[tokio::test]
+    async fn navigation_wait_times_out_no_sooner_than_it_says() {
+        let mut harness = navigation_test_harness(8);
+        let client = Arc::clone(&harness.page.browser.client);
+        let (mut events, event_cursor) = client.subscribe_with_cursor();
+        emit_navigation_response_without_extra_info(&harness);
+        let timeout = Duration::from_secs(1);
+        let started = tokio::time::Instant::now();
+        let result =
+            wait_for_test_navigation(&client, &mut events, event_cursor, "load", timeout).await;
+        assert!(matches!(result, Err(RwError::Timeout(1_000))));
+        assert!(started.elapsed() >= timeout, "{:?}", started.elapsed());
+        // Asked once, towards the end, whether the page had loaded after all.
+        assert!(harness.write_rx.try_recv().is_ok());
+        assert!(harness.write_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn navigation_wait_for_network_idle_outlasts_headers_that_never_come() {
+        let harness = navigation_test_harness(8);
+        let client = Arc::clone(&harness.page.browser.client);
+        let (mut events, event_cursor) = client.subscribe_with_cursor();
+        emit_navigation_response_without_extra_info(&harness);
+        harness.emit(json!({
+            "sessionId": "page-session",
+            "method": "Page.loadEventFired",
+            "params": {}
+        }));
+        let started = tokio::time::Instant::now();
+        wait_for_test_navigation(
+            &client,
+            &mut events,
+            event_cursor,
+            "networkidle",
+            Duration::from_secs(20),
+        )
+        .await
+        .expect("the network went idle");
+        assert!(
+            started.elapsed() >= Duration::from_millis(500),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn navigation_wait_for_network_idle_needs_no_response() {
+        let harness = navigation_test_harness(8);
+        let client = Arc::clone(&harness.page.browser.client);
+        let (mut events, event_cursor) = client.subscribe_with_cursor();
+        harness.emit(json!({
+            "sessionId": "page-session",
+            "method": "Page.loadEventFired",
+            "params": {}
+        }));
+        let navigation = wait_for_test_navigation(
+            &client,
+            &mut events,
+            event_cursor,
+            "networkidle",
+            Duration::from_secs(20),
+        )
+        .await
+        .expect("the network went idle");
+        assert!(navigation.response.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_page_too_busy_to_say_whether_it_loaded_is_waited_for() {
+        let harness = navigation_test_harness(2);
+        let client = Arc::clone(&harness.page.browser.client);
+        let (mut events, event_cursor) = client.subscribe_with_cursor();
+        // More than the listener holds, so it asks the page, which does not answer.
+        for index in 0..4 {
+            harness.emit(json!({
+                "sessionId": "other-session",
+                "method": "Page.frameStartedLoading",
+                "params": { "frameId": format!("frame-{index}") }
+            }));
+        }
+        let load = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            emit_navigation_response_without_extra_info(&harness);
+            harness.emit(json!({
+                "sessionId": "page-session",
+                "method": "Page.loadEventFired",
+                "params": {}
+            }));
+        };
+        let wait = wait_for_test_navigation(
+            &client,
+            &mut events,
+            event_cursor,
+            "load",
+            Duration::from_secs(20),
+        );
+        let (result, ()) = tokio::join!(wait, load);
+        assert!(result.expect("the page loaded").response.is_some());
+    }
+
     #[tokio::test]
     async fn history_wait_completes_on_back_forward_cache_restore_without_response() {
         let mut harness = navigation_test_harness(4);
@@ -60137,7 +60304,8 @@ async fn reconcile_navigation_state(
         .await
     {
         Ok(result) => result,
-        Err(RwError::Timeout(_)) => return Err(navigation_timeout(deadline)),
+        // Too busy to say, which is no reason to stop waiting for it.
+        Err(RwError::Timeout(_)) => return Ok(false),
         Err(error)
             if is_locator_wait_context_loss(&error) || is_page_not_attached_error(&error) =>
         {
@@ -60153,17 +60321,15 @@ async fn reconcile_navigation_state(
         return Ok(false);
     }
 
+    let Ok(remaining) = probe_deadline.remaining() else {
+        return Ok(false);
+    };
     let frame_tree = match client
-        .send(
-            "Page.getFrameTree",
-            json!({}),
-            Some(session_id),
-            probe_deadline.remaining()?,
-        )
+        .send("Page.getFrameTree", json!({}), Some(session_id), remaining)
         .await
     {
         Ok(frame_tree) => frame_tree,
-        Err(RwError::Timeout(_)) => return Err(navigation_timeout(deadline)),
+        Err(RwError::Timeout(_)) => return Ok(false),
         Err(error) if is_page_not_attached_error(&error) => return Ok(false),
         Err(error) => return Err(error),
     };
@@ -60492,6 +60658,13 @@ async fn wait_for_navigation(
     loop {
         let now = tokio::time::Instant::now();
         if now >= deadline.at {
+            // It got there, and had more to wait for.
+            if matcher.state_ready_to_return
+                || matcher.state_reached_deadline.is_some()
+                || matcher.network_idle_deadline.is_some()
+            {
+                return Ok(completed_navigation(matcher.response.take(), false));
+            }
             return Err(navigation_timeout(deadline));
         }
         if !deadline_reconciliation_attempted && now >= reconciliation_at {
@@ -60510,14 +60683,10 @@ async fn wait_for_navigation(
             }
             continue;
         }
-        if state == "networkidle"
-            && matcher.load_reached
-            && matcher.response.is_some()
-            && matcher.active_requests.is_empty()
-            && matcher
-                .network_idle_deadline
-                .map(|idle| now >= idle)
-                .unwrap_or(false)
+        if matcher
+            .network_idle_deadline
+            .map(|idle| now >= idle)
+            .unwrap_or(false)
         {
             return Ok(completed_navigation(matcher.response.take(), false));
         }
@@ -60547,10 +60716,8 @@ async fn wait_for_navigation(
         if !deadline_reconciliation_attempted {
             remaining = remaining.min(reconciliation_at.saturating_duration_since(now));
         }
-        if state == "networkidle" {
-            if let Some(idle_deadline) = matcher.network_idle_deadline {
-                remaining = remaining.min(idle_deadline - now);
-            }
+        if let Some(idle_deadline) = matcher.network_idle_deadline {
+            remaining = remaining.min(idle_deadline - now);
         }
         if let Some(grace_deadline) = matcher.state_reached_deadline {
             remaining = remaining.min(grace_deadline - now);
@@ -60628,24 +60795,9 @@ async fn wait_for_navigation(
                 continue;
             }
             Ok(Err(_)) => return Err(RwError::Message("CDP event stream closed".to_string())),
-            Err(_) => {
-                if !deadline_reconciliation_attempted
-                    && tokio::time::Instant::now() >= reconciliation_at
-                {
-                    continue;
-                }
-                if state == "networkidle"
-                    && matcher.load_reached
-                    && matcher.response.is_some()
-                    && matcher.active_requests.is_empty()
-                {
-                    return Ok(completed_navigation(matcher.response.take(), false));
-                }
-                if matcher.state_reached_deadline.is_some() {
-                    return Ok(completed_navigation(matcher.response.take(), false));
-                }
-                return Err(navigation_timeout(deadline));
-            }
+            // Whichever of the waits this was, it is told apart above. Most of
+            // them end long before the navigation's own.
+            Err(_) => continue,
         }
     }
 }
