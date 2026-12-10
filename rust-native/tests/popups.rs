@@ -58,6 +58,43 @@ const FRAME: &str = r#"<!doctype html><style>html { height: 100% }</style><scrip
   onmessage = event => event.source.postMessage('thanks', '*');
 </script>"#;
 
+/// Opens one of its own while it still loads.
+const NESTED: &str = r#"<!doctype html><title>nested</title>
+<script>window.open('/asking' + location.search)</script>"#;
+
+/// Opens one of its own when told to.
+const NESTING: &str = r#"<!doctype html><title>popup</title>
+<button id="open" onclick="window.open('/asking' + location.search, 'nested')">open</button>"#;
+
+/// Opens one of its own, and goes.
+const LEAVING: &str = r#"<!doctype html><title>leaving</title>
+<script>window.open('/asking' + location.search); window.close()</script>"#;
+
+/// Elsewhere, with a frame back here that opens one while it still loads.
+const BOUNCING: &str = r#"<!doctype html><title>bouncing</title><body><script>
+  const frame = document.createElement('iframe');
+  frame.src = location.origin.replace('localhost', '127.0.0.1') + '/nested' + location.search;
+  document.body.append(frame);
+</script>"#;
+
+const HANGING: &str = r#"<!doctype html><title>hanging</title>
+<script>setTimeout(() => { for (;;); }, 500)</script>"#;
+
+/// Asks what its address says to, either at once or a while later.
+const ASKING: &str = r#"<!doctype html><title>asking</title>
+<button id="activate">activate</button>
+<script>
+  const [what, after] = location.search.slice(1).split('&');
+  const ask = {
+    alert: () => alert('hello'),
+    confirm: () => confirm('hello'),
+    prompt: () => prompt('hello'),
+    print: () => print(),
+    beforeunload: () => addEventListener('beforeunload', event => event.preventDefault()),
+  }[what];
+  if (after) setTimeout(ask, after); else ask();
+</script>"#;
+
 /// A request's path and the user agent it came from.
 type Requests = Arc<Mutex<Vec<(String, String)>>>;
 
@@ -89,6 +126,12 @@ fn serve(mut stream: TcpStream, requests: &Requests) {
         "/sign-in" => SIGN_IN,
         "/closing" => "<!doctype html><title>popup</title><script>window.close()</script>",
         "/alerting" => "<!doctype html><title>popup</title><script>alert('hello')</script>",
+        "/nested" => NESTED,
+        "/nesting" => NESTING,
+        "/leaving" => LEAVING,
+        "/bouncing" => BOUNCING,
+        "/hanging" => HANGING,
+        "/asking" => ASKING,
         "/framed" => FRAMED,
         "/frame" => FRAME,
         _ => {
@@ -437,5 +480,140 @@ fn another_connection_opens_pages_as_before() {
     });
     assert_works(&opener, "over the other connection");
     other.close().expect("disconnect");
+    browser.close().expect("close browser");
+}
+
+/// Whatever the pop-up's page does, the page that led to it goes on working.
+fn assert_never_holds_up(expression: impl Fn(&str) -> String) {
+    let Some(browser) = launch(LaunchOptions::default()) else {
+        return;
+    };
+    let (addr, _) = start_server();
+    for kind in ["alert", "confirm", "prompt", "print"] {
+        let (opener, _events) = open(&browser, &format!("http://{addr}/opener"));
+        evaluate(&opener, &format!("void {}", expression(kind)));
+        assert_works(&opener, &format!("at once, with {kind}"));
+        thread::sleep(Duration::from_millis(1_500));
+        assert_works(&opener, &format!("a while after {kind}"));
+    }
+    browser.close().expect("close browser");
+}
+
+#[test]
+fn a_popup_of_one_still_loading_does_not_hold_up_the_first_page() {
+    assert_never_holds_up(|kind| format!("window.open('/nested?{kind}')"));
+}
+
+#[test]
+fn a_popup_of_one_that_closes_at_once_does_not_hold_up_the_first_page() {
+    assert_never_holds_up(|kind| format!("window.open('/leaving?{kind}&700')"));
+}
+
+#[test]
+fn a_popup_of_a_frame_in_another_does_not_hold_up_the_first_page() {
+    assert_never_holds_up(|kind| {
+        format!(
+            "window.open(location.origin.replace('127.0.0.1', 'localhost') + '/bouncing?{kind}')"
+        )
+    });
+}
+
+#[test]
+fn a_popup_of_one_that_closed_is_of_the_first_page() {
+    let Some(browser) = launch(LaunchOptions::default()) else {
+        return;
+    };
+    let (addr, _) = start_server();
+    for kind in ["alert", "confirm", "prompt", "print"] {
+        let (opener, events) = open(&browser, &format!("http://{addr}/opener"));
+        evaluate(
+            &opener,
+            &format!("void window.open('/nesting?{kind}&1500')"),
+        );
+        let popup = next_popup(&events);
+        popup.click("#open", quick()).expect("open from pop-up");
+        thread::sleep(Duration::from_millis(500));
+        popup.close(CloseOptions::default()).expect("close pop-up");
+        drop(popup);
+        // Nobody was there to be told of it before.
+        let left = next_popup(&events);
+        assert_works(&opener, &format!("before {kind}"));
+        thread::sleep(Duration::from_secs(2));
+        assert_works(&opener, &format!("after {kind}"));
+        assert_eq!(evaluate(&left, "document.title"), "asking", "{kind}");
+        left.close(CloseOptions::default()).expect("close pop-up");
+    }
+    browser.close().expect("close browser");
+}
+
+#[test]
+fn a_popup_nobody_has_may_ask_before_it_goes() {
+    let Some(browser) = launch(LaunchOptions::default()) else {
+        return;
+    };
+    let (addr, _) = start_server();
+    let (opener, events) = open(&browser, &format!("http://{addr}/opener"));
+    evaluate(
+        &opener,
+        "void window.open('/asking?beforeunload', 'asking')",
+    );
+    let popup = next_popup(&events);
+    // Chromium has no page ask that was never touched.
+    popup.click("#activate", quick()).expect("touch pop-up");
+    drop(popup);
+    evaluate(&opener, "void (popup = window.open('/popup', 'asking'))");
+    assert_works(&opener, "as it asks");
+    wait_for("the pop-up going", || {
+        evaluate(&opener, "popup.document.title") == "popup"
+    });
+    evaluate(&opener, "void popup.close()");
+    assert_works(&opener, "after it goes");
+    browser.close().expect("close browser");
+}
+
+#[test]
+fn a_popup_of_a_page_another_connection_has_is_left_to_it() {
+    let Some(browser) = launch(LaunchOptions::default()) else {
+        return;
+    };
+    let (addr, _) = start_server();
+    let other = chromium()
+        .connect_over_cdp(ConnectOptions::new(browser.ws_endpoint()))
+        .expect("connect");
+    let (opener, events) = open(&other, &format!("http://{addr}/opener"));
+    evaluate(&opener, "void (popup = window.open('/asking?alert&1000'))");
+    let popup = next_popup(&events).events();
+    let dialog = std::iter::from_fn(|| popup.recv_timeout(PATIENCE))
+        .find_map(|event| match event {
+            PageEvent::Dialog { dialog, .. } => Some(dialog),
+            _ => None,
+        })
+        .expect("the pop-up's dialog");
+    thread::sleep(Duration::from_secs(1));
+    dialog.accept(None).expect("still there to accept");
+    assert_works(&opener, "once it is answered");
+    other.close().expect("disconnect");
+    browser.close().expect("close browser");
+}
+
+#[test]
+fn a_popup_that_hangs_can_be_closed() {
+    let Some(browser) = launch(LaunchOptions::default()) else {
+        return;
+    };
+    let (addr, _) = start_server();
+    let (opener, events) = open(&browser, &format!("http://{addr}/opener"));
+    evaluate(
+        &opener,
+        "void window.open('/hanging', '_blank', 'noopener')",
+    );
+    let popup = next_popup(&events);
+    let popup_events = popup.events();
+    thread::sleep(Duration::from_secs(1));
+    popup.close(CloseOptions::default()).expect("close pop-up");
+    let closes = std::iter::from_fn(|| popup_events.recv_timeout(PATIENCE))
+        .any(|event| matches!(event, PageEvent::Closed));
+    assert!(closes, "the pop-up never closed");
+    assert_works(&opener, "after one that hung closes");
     browser.close().expect("close browser");
 }
