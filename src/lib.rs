@@ -17005,6 +17005,20 @@ return this.dataset.mainWorldOverride === "observed";
     }
 
     #[tokio::test]
+    async fn a_popup_that_never_starts_does_not_keep_the_browser() {
+        let mut harness = navigation_test_harness(64);
+        let browser = Arc::clone(&harness.page.browser);
+        register_test_page(&harness.page);
+        spawn_attached_target_listener(&browser, AttachedTargets::new(&browser.client));
+        *browser.stealth_user_agent_override.lock().unwrap() = Some(Value::Null);
+        emit_popup(&harness, "popup", "test-target");
+        harness.next_command("Page.enable").await;
+        let NavigationTestHarness { page, .. } = harness;
+        drop(page);
+        wait_until("the browser is kept", || Arc::strong_count(&browser) == 1).await;
+    }
+
+    #[tokio::test]
     async fn a_popup_is_the_connections_once_it_attaches_to_the_page_that_opened_it() {
         let mut harness = navigation_test_harness(64);
         let browser = Arc::clone(&harness.page.browser);
@@ -29989,6 +30003,12 @@ enum AttachedPageRegistration {
     ReservationLost,
 }
 
+struct AttachedPageTryClaim {
+    generation: u64,
+    attach_lock: Arc<tokio::sync::Mutex<()>>,
+    _attaching: tokio::sync::OwnedMutexGuard<()>,
+}
+
 enum AttachedPageClaim {
     Existing(Arc<PageInner>),
     Attach { generation: u64 },
@@ -30062,6 +30082,28 @@ impl AttachedPageRegistry {
             },
         );
         AttachedPageClaim::Attach { generation }
+    }
+
+    /// Claims a target unless somebody has it, or is attaching to it. They are
+    /// not waited for, as they may be waiting on the target to go on.
+    fn try_claim(&self, target_id: &str) -> Option<AttachedPageTryClaim> {
+        let AttachedPageReservation::Attach {
+            generation,
+            attach_lock,
+        } = self.reserve(target_id)
+        else {
+            return None;
+        };
+        let attaching = Arc::clone(&attach_lock).try_lock_owned().ok()?;
+        let claim = self.claim_after_lock(target_id, generation, &attach_lock);
+        let AttachedPageClaim::Attach { generation } = claim else {
+            return None;
+        };
+        Some(AttachedPageTryClaim {
+            generation,
+            attach_lock,
+            _attaching: attaching,
+        })
     }
 
     fn register(
@@ -55773,7 +55815,8 @@ fn spawn_attached_target_listener(browser: &Arc<BrowserInner>, targets: Attached
             let is_new =
                 cdp_event_sequence(&event).is_some_and(|sequence| sequence >= new_targets_cursor);
             if let Some(popup) = sessions.attach(&browser, &event, is_new) {
-                tokio::spawn(attend_popup(browser, popup));
+                let client = Arc::clone(&browser.client);
+                tokio::spawn(attend_popup(Arc::downgrade(&browser), client, popup));
             } else {
                 tokio::spawn(start_attached_target(browser, event, is_new));
             }
@@ -56025,12 +56068,12 @@ struct NewPopup {
 }
 
 /// Sees to a pop-up from when it is opened until it closes, be it anybody's
-/// page or not.
+/// page or not. It does not keep the browser for that.
 ///
 /// The session is kept all that while. A pop-up may share the process of the
 /// page that opened it, and a dialog that nobody is there to answer then holds
 /// up both, even if what opened it was another pop-up that is gone by now.
-async fn attend_popup(browser: Arc<BrowserInner>, popup: NewPopup) {
+async fn attend_popup(browser: Weak<BrowserInner>, client: Arc<CdpClient>, popup: NewPopup) {
     let NewPopup {
         target_id,
         session_id,
@@ -56040,8 +56083,8 @@ async fn attend_popup(browser: Arc<BrowserInner>, popup: NewPopup) {
         page: page_tx,
     } = popup;
     let mut attendant = PopupAttendant {
-        client: Arc::clone(&browser.client),
-        browser: Arc::downgrade(&browser),
+        client: Arc::clone(&client),
+        browser: browser.clone(),
         target_id: target_id.clone(),
         session_id: session_id.clone(),
         of_page: origin.opener.is_some(),
@@ -56051,18 +56094,31 @@ async fn attend_popup(browser: Arc<BrowserInner>, popup: NewPopup) {
     };
     let start = async {
         let Some(opener) = &mut origin.opener else {
-            let_popup_go_on(&browser.client, &session_id).await;
+            let_popup_go_on(&client, &session_id).await;
             return None;
         };
-        let page = adopt_popup(&browser, &target_id, context_id, &session_id)
-            .await
-            .unwrap_or(None);
-        if page.is_none() {
-            let_popup_go_on(&browser.client, &session_id).await;
+        let subscription = client.subscribe_with_cursor();
+        // `None` if another caller has it, or is about to.
+        let claim = browser
+            .upgrade()
+            .and_then(|browser| browser.attached_pages.try_claim(&target_id));
+        let is_set_up =
+            claim.is_some() && start_popup(&browser, &client, &session_id).await.is_ok();
+        if !is_set_up {
+            let_popup_go_on(&client, &session_id).await;
         }
         let keeper = opener.page().await;
-        if let (Some(page), Some(keeper)) = (&page, &keeper) {
-            PagePopups::keep(Arc::clone(keeper), page);
+        let mut page = None;
+        if let (Some(keeper), Some(claim), true) = (&keeper, claim, is_set_up) {
+            page = adopt_popup(
+                keeper,
+                claim,
+                &target_id,
+                context_id,
+                &session_id,
+                subscription,
+            )
+            .await;
         }
         let own = page.as_ref().or(keeper.as_ref()).map(Arc::downgrade);
         page_tx.send_replace(Some(own.unwrap_or_default()));
@@ -56073,9 +56129,8 @@ async fn attend_popup(browser: Arc<BrowserInner>, popup: NewPopup) {
         page = start => page,
         () = attendant.attend() => None,
     };
-    drop(browser);
     attendant.attend().await;
-    if let Some(browser) = attendant.browser.upgrade() {
+    if let Some(browser) = browser.upgrade() {
         browser.attached_pages.forget(&target_id);
     }
 
@@ -56107,64 +56162,37 @@ async fn let_popup_go_on(client: &CdpClient, session_id: &str) {
     );
 }
 
-/// Takes a pop-up as a page, over the session Chromium attached to it. `None`
-/// if another caller has it, or is about to.
+/// Takes a pop-up that was set up as a page, over the session Chromium attached
+/// to it.
 async fn adopt_popup(
-    browser: &Arc<BrowserInner>,
+    keeper: &Arc<PageInner>,
+    claim: AttachedPageTryClaim,
     target_id: &str,
     context_id: Option<String>,
     session_id: &str,
-) -> RwResult<Option<Arc<PageInner>>> {
-    let reservation = browser.attached_pages.reserve(target_id);
-    let AttachedPageReservation::Attach {
-        generation,
-        attach_lock,
-    } = reservation
-    else {
-        return Ok(None);
-    };
-    // Not waited for: whoever has it may be waiting on the pop-up to go on.
-    let Ok(_attaching) = attach_lock.try_lock() else {
-        return Ok(None);
-    };
-    let claim = browser
-        .attached_pages
-        .claim_after_lock(target_id, generation, &attach_lock);
-    let AttachedPageClaim::Attach { generation } = claim else {
-        return Ok(None);
-    };
-    let attach = async {
-        let (page_events, event_stream_start_cursor) = browser.client.subscribe_with_cursor();
-        start_popup(browser, session_id).await?;
-        track_attached_page(
-            Arc::clone(browser),
-            target_id.to_string(),
-            context_id,
-            generation,
-            session_id.to_string(),
-            page_events,
-            event_stream_start_cursor,
-        )
-        .await
-    };
-    let attached = tokio::time::timeout(POPUP_START_TIMEOUT, attach)
-        .await
-        .unwrap_or_else(|_| Err(RwError::Timeout(duration_millis_u64(POPUP_START_TIMEOUT))));
-    let registered = attached.and_then(|page| {
-        match browser
-            .attached_pages
-            .register(target_id, &page, generation, &attach_lock)
-        {
-            AttachedPageRegistration::Registered => Ok(page),
-            _ => Err(RwError::Closed),
-        }
-    });
-    if registered.is_err() {
+    (page_events, event_stream_start_cursor): (broadcast::Receiver<Value>, u64),
+) -> Option<Arc<PageInner>> {
+    let browser = &keeper.browser;
+    let page = track_attached_page(
+        Arc::clone(browser),
+        target_id.to_string(),
+        context_id,
+        claim.generation,
+        session_id.to_string(),
+        page_events,
+        event_stream_start_cursor,
+    )
+    .await
+    .ok()?;
+    let registration =
         browser
             .attached_pages
-            .remove_reservation(target_id, generation, &attach_lock);
+            .register(target_id, &page, claim.generation, &claim.attach_lock);
+    if !matches!(registration, AttachedPageRegistration::Registered) {
+        return None;
     }
-    registered.map(Some)
+    PagePopups::keep(Arc::clone(keeper), &page);
+    Some(page)
 }
 
 /// Sets a pop-up up as [`attach_existing_page`] does, and lets it go on.
@@ -56172,9 +56200,15 @@ async fn adopt_popup(
 /// It is sent all of it at once and then waited for, in that order, so that it
 /// holds from the pop-up's first request. A pop-up that does not share its
 /// opener's process answers nothing until it is let go on.
-async fn start_popup(browser: &BrowserInner, session_id: &str) -> RwResult<()> {
-    let client = &browser.client;
-    let user_agent_override = stealth_user_agent_override(browser).await?;
+async fn start_popup(
+    browser: &Weak<BrowserInner>,
+    client: &CdpClient,
+    session_id: &str,
+) -> RwResult<()> {
+    let user_agent_override = {
+        let browser = browser.upgrade().ok_or(RwError::Closed)?;
+        stealth_user_agent_override(&browser).await?
+    };
     let stealth_init_script = stealth_init_script();
     let mut commands = DEFAULT_ATTACHED_SESSION_DOMAINS
         .into_iter()
@@ -56211,6 +56245,9 @@ async fn start_popup(browser: &BrowserInner, session_id: &str) -> RwResult<()> {
         ),
         ("Target.setAutoAttach", iframe_auto_attach_params()),
         ("Runtime.runIfWaitingForDebugger", json!({})),
+        // Asked for again once it is a page, which keeps its browser. By then
+        // the answer should not take long.
+        ("Page.getFrameTree", json!({})),
     ]);
     let queued = commands
         .into_iter()
@@ -56224,9 +56261,11 @@ async fn start_popup(browser: &BrowserInner, session_id: &str) -> RwResult<()> {
         if method == "Runtime.evaluate" {
             // The document it runs in may be gone before it can answer.
             tokio::spawn(command.wait());
-            continue;
+        } else if method == "Page.getFrameTree" {
+            let _ = tokio::time::timeout(Duration::from_secs(5), command.wait()).await;
+        } else {
+            command.wait().await?;
         }
-        command.wait().await?;
     }
     Ok(())
 }
