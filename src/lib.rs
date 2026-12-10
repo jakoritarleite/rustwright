@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::LazyLock;
 #[cfg(feature = "python")]
 use std::sync::OnceLock;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -43,12 +43,17 @@ use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue, Uri};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream};
 
+mod lock_order;
 mod startup_timing;
 mod telemetry;
+
+use lock_order::{OrderedMutex, OrderedMutexGuard};
 
 pub type RwResult<T> = Result<T, RwError>;
 type CdpPendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<RwResult<Value>>>>>;
 type CdpOutstandingMap = Arc<Mutex<HashMap<u64, CdpOutstandingCommand>>>;
+type EventLogMutex = OrderedMutex<CdpEventLog, { lock_order::EVENT_LOG }>;
+type NetworkRequestMutex = OrderedMutex<NetworkRequestStore, { lock_order::NETWORK_REQUESTS }>;
 #[cfg(feature = "test-support")]
 static CONNECT_DNS_RESOLUTION_COUNT: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "test-support")]
@@ -3252,7 +3257,7 @@ mod tests {
         write_rx: mpsc::UnboundedReceiver<CdpOutgoing>,
         pending: CdpPendingMap,
         events: broadcast::Sender<Value>,
-        event_log: Arc<Mutex<CdpEventLog>>,
+        event_log: Arc<EventLogMutex>,
         fill_value: Option<String>,
         fill_guard_key: Option<String>,
         focus_target: bool,
@@ -3530,7 +3535,7 @@ mod tests {
         let (write_tx, write_rx) = mpsc::unbounded_channel();
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let (events, _) = broadcast::channel(4);
-        let event_log = Arc::new(Mutex::new(CdpEventLog::new()));
+        let event_log = Arc::new(EventLogMutex::new(CdpEventLog::new()));
         let (alive_tx, _) = watch::channel(true);
         let client = CdpClient {
             write_tx,
@@ -3603,11 +3608,11 @@ mod tests {
                 registry_generation: 0,
                 session_id: "test-session".to_string(),
                 context_id: None,
-                main_frame_id: Mutex::new(None),
-                navigation_transition_lock: Mutex::new(NavigationTransitionState::default()),
-                frame_state: Mutex::new(PageFrameState::new("test-session".to_string())),
+                main_frame_id: OrderedMutex::new(None),
+                navigation_transition_lock: OrderedMutex::new(NavigationTransitionState::default()),
+                frame_state: OrderedMutex::new(PageFrameState::new("test-session".to_string())),
                 iframe_setup_tasks: IframeSetupTaskRegistry::default(),
-                network_requests: Arc::new(Mutex::new(NetworkRequestStore::new(0))),
+                network_requests: Arc::new(NetworkRequestMutex::new(NetworkRequestStore::new(0))),
                 event_stream_start_cursor: 0,
                 background_override_active: Arc::new(AtomicBool::new(false)),
                 screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -3619,11 +3624,11 @@ mod tests {
                 target_closed: AtomicBool::new(false),
                 crashed: AtomicBool::new(false),
                 close_target_on_drop: AtomicBool::new(false),
-                console_records: Mutex::new(ConsoleRecordStore::default()),
+                console_records: OrderedMutex::new(ConsoleRecordStore::default()),
                 console_capture: ConsoleCaptureState::default(),
-                console_replay_until_event_cursor: Mutex::new(HashMap::new()),
+                console_replay_until_event_cursor: OrderedMutex::new(HashMap::new()),
                 observation_event_cursor: AtomicU64::new(0),
-                native_network_records: Mutex::new(NativeNetworkRecordStore::new(1)),
+                native_network_records: OrderedMutex::new(NativeNetworkRecordStore::new(1)),
             }),
         };
         (page, peer)
@@ -5611,7 +5616,7 @@ multiline-compatible = """4.5.6"""
         let (write_tx, mut write_rx) = mpsc::unbounded_channel();
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let (events, _) = broadcast::channel(4);
-        let event_log = Arc::new(Mutex::new(CdpEventLog::new()));
+        let event_log = Arc::new(EventLogMutex::new(CdpEventLog::new()));
         let (alive_tx, _) = watch::channel(true);
         let client = Arc::new(CdpClient {
             write_tx,
@@ -5651,11 +5656,11 @@ multiline-compatible = """4.5.6"""
                 registry_generation: 0,
                 session_id: "test-session".to_string(),
                 context_id: None,
-                main_frame_id: Mutex::new(None),
-                navigation_transition_lock: Mutex::new(NavigationTransitionState::default()),
-                frame_state: Mutex::new(PageFrameState::new("test-session".to_string())),
+                main_frame_id: OrderedMutex::new(None),
+                navigation_transition_lock: OrderedMutex::new(NavigationTransitionState::default()),
+                frame_state: OrderedMutex::new(PageFrameState::new("test-session".to_string())),
                 iframe_setup_tasks: IframeSetupTaskRegistry::default(),
-                network_requests: Arc::new(Mutex::new(NetworkRequestStore::new(0))),
+                network_requests: Arc::new(NetworkRequestMutex::new(NetworkRequestStore::new(0))),
                 event_stream_start_cursor: 0,
                 background_override_active: Arc::new(AtomicBool::new(false)),
                 screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -5667,11 +5672,11 @@ multiline-compatible = """4.5.6"""
                 target_closed: AtomicBool::new(false),
                 crashed: AtomicBool::new(false),
                 close_target_on_drop: AtomicBool::new(false),
-                console_records: Mutex::new(ConsoleRecordStore::default()),
+                console_records: OrderedMutex::new(ConsoleRecordStore::default()),
                 console_capture: ConsoleCaptureState::default(),
-                console_replay_until_event_cursor: Mutex::new(HashMap::new()),
+                console_replay_until_event_cursor: OrderedMutex::new(HashMap::new()),
                 observation_event_cursor: AtomicU64::new(0),
-                native_network_records: Mutex::new(NativeNetworkRecordStore::new(1)),
+                native_network_records: OrderedMutex::new(NativeNetworkRecordStore::new(1)),
             }),
         };
         *page.inner.main_frame_id.lock().unwrap() = Some("main-frame".to_string());
@@ -5772,7 +5777,7 @@ multiline-compatible = """4.5.6"""
         let (write_tx, mut write_rx) = mpsc::unbounded_channel();
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let (events, _) = broadcast::channel(4);
-        let event_log = Arc::new(Mutex::new(CdpEventLog::new()));
+        let event_log = Arc::new(EventLogMutex::new(CdpEventLog::new()));
         let (alive_tx, _) = watch::channel(true);
         let client = Arc::new(CdpClient {
             write_tx,
@@ -5812,11 +5817,11 @@ multiline-compatible = """4.5.6"""
                 registry_generation: 0,
                 session_id: "test-session".to_string(),
                 context_id: None,
-                main_frame_id: Mutex::new(None),
-                navigation_transition_lock: Mutex::new(NavigationTransitionState::default()),
-                frame_state: Mutex::new(PageFrameState::new("test-session".to_string())),
+                main_frame_id: OrderedMutex::new(None),
+                navigation_transition_lock: OrderedMutex::new(NavigationTransitionState::default()),
+                frame_state: OrderedMutex::new(PageFrameState::new("test-session".to_string())),
                 iframe_setup_tasks: IframeSetupTaskRegistry::default(),
-                network_requests: Arc::new(Mutex::new(NetworkRequestStore::new(0))),
+                network_requests: Arc::new(NetworkRequestMutex::new(NetworkRequestStore::new(0))),
                 event_stream_start_cursor: 0,
                 background_override_active: Arc::new(AtomicBool::new(false)),
                 screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -5828,11 +5833,11 @@ multiline-compatible = """4.5.6"""
                 target_closed: AtomicBool::new(false),
                 crashed: AtomicBool::new(false),
                 close_target_on_drop: AtomicBool::new(false),
-                console_records: Mutex::new(ConsoleRecordStore::default()),
+                console_records: OrderedMutex::new(ConsoleRecordStore::default()),
                 console_capture: ConsoleCaptureState::default(),
-                console_replay_until_event_cursor: Mutex::new(HashMap::new()),
+                console_replay_until_event_cursor: OrderedMutex::new(HashMap::new()),
                 observation_event_cursor: AtomicU64::new(0),
-                native_network_records: Mutex::new(NativeNetworkRecordStore::new(1)),
+                native_network_records: OrderedMutex::new(NativeNetworkRecordStore::new(1)),
             }),
         };
         let responder = browser.runtime.handle().spawn(async move {
@@ -5886,7 +5891,7 @@ multiline-compatible = """4.5.6"""
         let (write_tx, mut write_rx) = mpsc::unbounded_channel();
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let (events, _) = broadcast::channel(4);
-        let event_log = Arc::new(Mutex::new(CdpEventLog::new()));
+        let event_log = Arc::new(EventLogMutex::new(CdpEventLog::new()));
         let (alive_tx, _) = watch::channel(true);
         let client = CdpClient {
             write_tx,
@@ -6286,7 +6291,7 @@ multiline-compatible = """4.5.6"""
         let (write_tx, mut write_rx) = mpsc::unbounded_channel();
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let (events, _) = broadcast::channel(4);
-        let event_log = Arc::new(Mutex::new(CdpEventLog::new()));
+        let event_log = Arc::new(EventLogMutex::new(CdpEventLog::new()));
         let (alive_tx, _) = watch::channel(true);
         let client = CdpClient {
             write_tx,
@@ -6365,7 +6370,7 @@ multiline-compatible = """4.5.6"""
         let (write_tx, mut write_rx) = mpsc::unbounded_channel();
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let (events, _) = broadcast::channel(4);
-        let event_log = Arc::new(Mutex::new(CdpEventLog::new()));
+        let event_log = Arc::new(EventLogMutex::new(CdpEventLog::new()));
         let (alive_tx, _) = watch::channel(true);
         let client = CdpClient {
             write_tx,
@@ -6474,7 +6479,7 @@ multiline-compatible = """4.5.6"""
                 pending: Arc::new(Mutex::new(HashMap::new())),
                 outstanding: Arc::new(Mutex::new(HashMap::new())),
                 events,
-                event_log: Arc::new(Mutex::new(CdpEventLog::new())),
+                event_log: Arc::new(EventLogMutex::new(CdpEventLog::new())),
                 traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
                 runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
                 next_id: AtomicU64::new(1),
@@ -6504,16 +6509,16 @@ multiline-compatible = """4.5.6"""
                 registry_generation: 0,
                 session_id: "test-session".to_string(),
                 context_id: None,
-                main_frame_id: Mutex::new(None),
-                navigation_transition_lock: Mutex::new(NavigationTransitionState::default()),
-                frame_state: Mutex::new(PageFrameState::new("test-session".to_string())),
+                main_frame_id: OrderedMutex::new(None),
+                navigation_transition_lock: OrderedMutex::new(NavigationTransitionState::default()),
+                frame_state: OrderedMutex::new(PageFrameState::new("test-session".to_string())),
                 iframe_setup_tasks: IframeSetupTaskRegistry::default(),
-                network_requests: Arc::new(Mutex::new(NetworkRequestStore::new(0))),
-                console_records: Mutex::new(ConsoleRecordStore::default()),
+                network_requests: Arc::new(NetworkRequestMutex::new(NetworkRequestStore::new(0))),
+                console_records: OrderedMutex::new(ConsoleRecordStore::default()),
                 console_capture: ConsoleCaptureState::default(),
-                console_replay_until_event_cursor: Mutex::new(HashMap::new()),
+                console_replay_until_event_cursor: OrderedMutex::new(HashMap::new()),
                 observation_event_cursor: AtomicU64::new(0),
-                native_network_records: Mutex::new(NativeNetworkRecordStore::new(1)),
+                native_network_records: OrderedMutex::new(NativeNetworkRecordStore::new(1)),
                 event_stream_start_cursor: 0,
                 background_override_active: Arc::new(AtomicBool::new(false)),
                 screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -9472,7 +9477,7 @@ multiline-compatible = """4.5.6"""
                     pending: Arc::new(Mutex::new(HashMap::new())),
                     outstanding: Arc::new(Mutex::new(HashMap::new())),
                     events,
-                    event_log: Arc::new(Mutex::new(CdpEventLog::new())),
+                    event_log: Arc::new(EventLogMutex::new(CdpEventLog::new())),
                     traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
                     runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
                     next_id: AtomicU64::new(1),
@@ -9544,7 +9549,7 @@ multiline-compatible = """4.5.6"""
                 pending: Arc::new(Mutex::new(HashMap::new())),
                 outstanding: Arc::new(Mutex::new(HashMap::new())),
                 events,
-                event_log: Arc::new(Mutex::new(CdpEventLog::new())),
+                event_log: Arc::new(EventLogMutex::new(CdpEventLog::new())),
                 traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
                 runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
                 next_id: AtomicU64::new(1),
@@ -9575,16 +9580,16 @@ multiline-compatible = """4.5.6"""
             registry_generation: 1,
             session_id: "root-session".to_string(),
             context_id: None,
-            main_frame_id: Mutex::new(None),
-            navigation_transition_lock: Mutex::new(NavigationTransitionState::default()),
-            frame_state: Mutex::new(frame_state),
+            main_frame_id: OrderedMutex::new(None),
+            navigation_transition_lock: OrderedMutex::new(NavigationTransitionState::default()),
+            frame_state: OrderedMutex::new(frame_state),
             iframe_setup_tasks: IframeSetupTaskRegistry::default(),
-            network_requests: Arc::new(Mutex::new(NetworkRequestStore::new(0))),
-            console_records: Mutex::new(ConsoleRecordStore::default()),
+            network_requests: Arc::new(NetworkRequestMutex::new(NetworkRequestStore::new(0))),
+            console_records: OrderedMutex::new(ConsoleRecordStore::default()),
             console_capture: ConsoleCaptureState::default(),
-            console_replay_until_event_cursor: Mutex::new(HashMap::new()),
+            console_replay_until_event_cursor: OrderedMutex::new(HashMap::new()),
             observation_event_cursor: AtomicU64::new(0),
-            native_network_records: Mutex::new(NativeNetworkRecordStore::new(1)),
+            native_network_records: OrderedMutex::new(NativeNetworkRecordStore::new(1)),
             event_stream_start_cursor: 0,
             background_override_active: Arc::new(AtomicBool::new(false)),
             screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -9950,7 +9955,7 @@ multiline-compatible = """4.5.6"""
         let (write_tx, mut write_rx) = mpsc::unbounded_channel();
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let (events, _) = broadcast::channel(4);
-        let event_log = Arc::new(Mutex::new(CdpEventLog::new()));
+        let event_log = Arc::new(EventLogMutex::new(CdpEventLog::new()));
         let (alive_tx, _) = watch::channel(true);
         let client = CdpClient {
             write_tx,
@@ -10034,7 +10039,7 @@ multiline-compatible = """4.5.6"""
                 pending: Arc::new(Mutex::new(HashMap::new())),
                 outstanding: Arc::new(Mutex::new(HashMap::new())),
                 events,
-                event_log: Arc::new(Mutex::new(CdpEventLog::new())),
+                event_log: Arc::new(EventLogMutex::new(CdpEventLog::new())),
                 traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
                 runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
                 next_id: AtomicU64::new(1),
@@ -10170,7 +10175,7 @@ multiline-compatible = """4.5.6"""
         let (write_tx, mut write_rx) = mpsc::unbounded_channel();
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let (events, _) = broadcast::channel(4);
-        let event_log = Arc::new(Mutex::new(CdpEventLog::new()));
+        let event_log = Arc::new(EventLogMutex::new(CdpEventLog::new()));
         let (alive_tx, _) = watch::channel(true);
         let client = CdpClient {
             write_tx,
@@ -10256,7 +10261,7 @@ multiline-compatible = """4.5.6"""
         let (write_tx, mut write_rx) = mpsc::unbounded_channel();
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let (events, _) = broadcast::channel(4);
-        let event_log = Arc::new(Mutex::new(CdpEventLog::new()));
+        let event_log = Arc::new(EventLogMutex::new(CdpEventLog::new()));
         let (alive_tx, _) = watch::channel(true);
         let client = CdpClient {
             write_tx,
@@ -10339,7 +10344,7 @@ multiline-compatible = """4.5.6"""
             pending: Arc::clone(&pending),
             outstanding: Arc::new(Mutex::new(HashMap::new())),
             events,
-            event_log: Arc::new(Mutex::new(CdpEventLog::new())),
+            event_log: Arc::new(EventLogMutex::new(CdpEventLog::new())),
             traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
             runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
             next_id: AtomicU64::new(1),
@@ -10515,7 +10520,7 @@ multiline-compatible = """4.5.6"""
                 pending: Arc::new(Mutex::new(HashMap::new())),
                 outstanding: Arc::new(Mutex::new(HashMap::new())),
                 events,
-                event_log: Arc::new(Mutex::new(CdpEventLog::new())),
+                event_log: Arc::new(EventLogMutex::new(CdpEventLog::new())),
                 traffic_log: Arc::new(Mutex::new(CdpTrafficLog::new())),
                 runtime_state: Arc::new(Mutex::new(CdpRuntimeState::new(None))),
                 next_id: AtomicU64::new(1),
@@ -10545,16 +10550,18 @@ multiline-compatible = """4.5.6"""
                 registry_generation: generation,
                 session_id: format!("session-{generation}"),
                 context_id: None,
-                main_frame_id: Mutex::new(None),
-                navigation_transition_lock: Mutex::new(NavigationTransitionState::default()),
-                frame_state: Mutex::new(PageFrameState::new(format!("session-{generation}"))),
+                main_frame_id: OrderedMutex::new(None),
+                navigation_transition_lock: OrderedMutex::new(NavigationTransitionState::default()),
+                frame_state: OrderedMutex::new(PageFrameState::new(format!(
+                    "session-{generation}"
+                ))),
                 iframe_setup_tasks: IframeSetupTaskRegistry::default(),
-                network_requests: Arc::new(Mutex::new(NetworkRequestStore::new(0))),
-                console_records: Mutex::new(ConsoleRecordStore::default()),
+                network_requests: Arc::new(NetworkRequestMutex::new(NetworkRequestStore::new(0))),
+                console_records: OrderedMutex::new(ConsoleRecordStore::default()),
                 console_capture: ConsoleCaptureState::default(),
-                console_replay_until_event_cursor: Mutex::new(HashMap::new()),
+                console_replay_until_event_cursor: OrderedMutex::new(HashMap::new()),
                 observation_event_cursor: AtomicU64::new(0),
-                native_network_records: Mutex::new(NativeNetworkRecordStore::new(1)),
+                native_network_records: OrderedMutex::new(NativeNetworkRecordStore::new(1)),
                 event_stream_start_cursor: 0,
                 background_override_active: Arc::new(AtomicBool::new(false)),
                 screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -10660,8 +10667,14 @@ multiline-compatible = """4.5.6"""
             store
         }
 
-        let shared_requests = Arc::new(Mutex::new(store("https://example.test/start", 5)));
-        let working_requests = Arc::new(Mutex::new(store("https://example.test/final", 8)));
+        let shared_requests = Arc::new(NetworkRequestMutex::new(store(
+            "https://example.test/start",
+            5,
+        )));
+        let working_requests = Arc::new(NetworkRequestMutex::new(store(
+            "https://example.test/final",
+            8,
+        )));
         let (_sender, receiver) = broadcast::channel(4);
         let receiver_slot = Arc::new(Mutex::new(None));
         let state_slot = Arc::new(Mutex::new(None));
@@ -10789,7 +10802,7 @@ multiline-compatible = """4.5.6"""
         working_store
             .applied_order
             .push_back((1, "request-1".to_string()));
-        let working_requests = Arc::new(Mutex::new(working_store));
+        let working_requests = Arc::new(NetworkRequestMutex::new(working_store));
         let (_sender, receiver) = broadcast::channel(4);
         let receiver_slot = Arc::new(Mutex::new(None));
         let state_slot = Arc::new(Mutex::new(None));
@@ -10855,8 +10868,8 @@ multiline-compatible = """4.5.6"""
         event_log.push(tombstone);
         event_log.push(request_event("https://example.test/current"));
         let current_event = event_log.entries_since(0)[2].1.clone();
-        let event_log = Arc::new(Mutex::new(event_log));
-        let requests = Arc::new(Mutex::new(NetworkRequestStore::new(0)));
+        let event_log = Arc::new(EventLogMutex::new(event_log));
+        let requests = Arc::new(NetworkRequestMutex::new(NetworkRequestStore::new(0)));
         let mut state = NetworkObservationState::new();
 
         let result = process_network_observation_event(
@@ -10904,8 +10917,13 @@ multiline-compatible = """4.5.6"""
             store
         }
 
-        let shared_requests = Arc::new(Mutex::new(store("https://example.test/stale", 8)));
-        let working_requests = Arc::new(Mutex::new(shared_requests.lock().unwrap().clone()));
+        let shared_requests = Arc::new(NetworkRequestMutex::new(store(
+            "https://example.test/stale",
+            8,
+        )));
+        let working_requests = Arc::new(NetworkRequestMutex::new(
+            shared_requests.lock().unwrap().clone(),
+        ));
         let (_sender, receiver) = broadcast::channel(4);
         let receiver_slot = Arc::new(Mutex::new(None));
         let state_slot = Arc::new(Mutex::new(None));
@@ -10935,7 +10953,7 @@ multiline-compatible = """4.5.6"""
         assert!(requests.applied_order.is_empty());
         drop(requests);
 
-        let event_log = Arc::new(Mutex::new(CdpEventLog::new()));
+        let event_log = Arc::new(EventLogMutex::new(CdpEventLog::new()));
         let mut state = NetworkObservationState::new();
         let initial = json!({
             "sessionId": "page-session",
@@ -11040,8 +11058,10 @@ multiline-compatible = """4.5.6"""
             })
         }
 
-        let shared_requests = Arc::new(Mutex::new(NetworkRequestStore::new(7_999)));
-        let working_requests = Arc::new(Mutex::new(shared_requests.lock().unwrap().clone()));
+        let shared_requests = Arc::new(NetworkRequestMutex::new(NetworkRequestStore::new(7_999)));
+        let working_requests = Arc::new(NetworkRequestMutex::new(
+            shared_requests.lock().unwrap().clone(),
+        ));
         {
             let mut working = working_requests.lock().unwrap();
             let stale = request_event(
@@ -11121,7 +11141,7 @@ multiline-compatible = """4.5.6"""
         let response = process_network_observation_event(
             9_001,
             &response_event,
-            &Arc::new(Mutex::new(CdpEventLog::new())),
+            &Arc::new(EventLogMutex::new(CdpEventLog::new())),
             "page-session",
             &shared_requests,
             true,
@@ -11162,8 +11182,10 @@ multiline-compatible = """4.5.6"""
             })
         }
 
-        let shared_requests = Arc::new(Mutex::new(NetworkRequestStore::new(7_999)));
-        let working_requests = Arc::new(Mutex::new(shared_requests.lock().unwrap().clone()));
+        let shared_requests = Arc::new(NetworkRequestMutex::new(NetworkRequestStore::new(7_999)));
+        let working_requests = Arc::new(NetworkRequestMutex::new(
+            shared_requests.lock().unwrap().clone(),
+        ));
         {
             let mut working = working_requests.lock().unwrap();
             let initial = request_event("https://example.test/pre-reset", false);
@@ -11208,8 +11230,8 @@ multiline-compatible = """4.5.6"""
 
     #[test]
     fn combined_page_stream_reuses_network_state_and_preserves_lifecycle_order() {
-        let event_log = Arc::new(Mutex::new(CdpEventLog::new()));
-        let requests = Arc::new(Mutex::new(NetworkRequestStore::new(1)));
+        let event_log = Arc::new(EventLogMutex::new(CdpEventLog::new()));
+        let requests = Arc::new(NetworkRequestMutex::new(NetworkRequestStore::new(1)));
         let mut state = PageEventStreamState::new();
         let request = json!({
             "sessionId": "page-session",
@@ -12581,8 +12603,8 @@ multiline-compatible = """4.5.6"""
 
     #[test]
     fn combined_page_stream_filters_sessions_and_merges_frame_navigation_methods() {
-        let event_log = Arc::new(Mutex::new(CdpEventLog::new()));
-        let requests = Arc::new(Mutex::new(NetworkRequestStore::new(5)));
+        let event_log = Arc::new(EventLogMutex::new(CdpEventLog::new()));
+        let requests = Arc::new(NetworkRequestMutex::new(NetworkRequestStore::new(5)));
         let mut state = PageEventStreamState::new();
         let wrong_session = json!({
             "sessionId": "other-session",
@@ -12623,7 +12645,7 @@ multiline-compatible = """4.5.6"""
         write_rx: mpsc::UnboundedReceiver<CdpOutgoing>,
         pending: CdpPendingMap,
         events: broadcast::Sender<Value>,
-        event_log: Arc<Mutex<CdpEventLog>>,
+        event_log: Arc<EventLogMutex>,
     }
 
     impl NavigationTestHarness {
@@ -12793,7 +12815,7 @@ multiline-compatible = """4.5.6"""
         let (write_tx, write_rx) = mpsc::unbounded_channel();
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let (events, _) = broadcast::channel(event_capacity);
-        let event_log = Arc::new(Mutex::new(CdpEventLog::new()));
+        let event_log = Arc::new(EventLogMutex::new(CdpEventLog::new()));
         let (alive_tx, _) = watch::channel(true);
         let client = Arc::new(CdpClient {
             write_tx,
@@ -12832,16 +12854,16 @@ multiline-compatible = """4.5.6"""
             registry_generation: 0,
             session_id: "page-session".to_string(),
             context_id: None,
-            main_frame_id: Mutex::new(None),
-            navigation_transition_lock: Mutex::new(NavigationTransitionState::default()),
-            frame_state: Mutex::new(PageFrameState::new("page-session".to_string())),
+            main_frame_id: OrderedMutex::new(None),
+            navigation_transition_lock: OrderedMutex::new(NavigationTransitionState::default()),
+            frame_state: OrderedMutex::new(PageFrameState::new("page-session".to_string())),
             iframe_setup_tasks: IframeSetupTaskRegistry::default(),
-            network_requests: Arc::new(Mutex::new(NetworkRequestStore::new(0))),
-            console_records: Mutex::new(ConsoleRecordStore::default()),
+            network_requests: Arc::new(NetworkRequestMutex::new(NetworkRequestStore::new(0))),
+            console_records: OrderedMutex::new(ConsoleRecordStore::default()),
             console_capture: ConsoleCaptureState::default(),
-            console_replay_until_event_cursor: Mutex::new(HashMap::new()),
+            console_replay_until_event_cursor: OrderedMutex::new(HashMap::new()),
             observation_event_cursor: AtomicU64::new(0),
-            native_network_records: Mutex::new(NativeNetworkRecordStore::new(1)),
+            native_network_records: OrderedMutex::new(NativeNetworkRecordStore::new(1)),
             event_stream_start_cursor: 0,
             background_override_active: Arc::new(AtomicBool::new(false)),
             screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -19231,15 +19253,21 @@ return this.dataset.mainWorldOverride === "observed";
         .await
         .expect("page lifecycle must enter Closing before the registry drain");
 
-        register_attached_iframe_session(
-            &page,
-            "racing-close-frame".to_string(),
-            Some("root-frame".to_string()),
-            "racing-close-session".to_string(),
-            None,
-            None,
-            Duration::from_secs(5),
-        );
+        // Not on this thread, which holds the registry.
+        let racing_page = Arc::clone(&page);
+        tokio::task::spawn_blocking(move || {
+            register_attached_iframe_session(
+                &racing_page,
+                "racing-close-frame".to_string(),
+                Some("root-frame".to_string()),
+                "racing-close-session".to_string(),
+                None,
+                None,
+                Duration::from_secs(5),
+            );
+        })
+        .await
+        .unwrap();
         assert_eq!(
             registry.len(),
             1,
@@ -24628,7 +24656,7 @@ return this.dataset.mainWorldOverride === "observed";
         }));
         let cutoff = log.cursor();
         log.finalize_console_replay_cutoff("page-session", generation, cutoff);
-        let event_log = Arc::new(Mutex::new(log));
+        let event_log = Arc::new(EventLogMutex::new(log));
         let cutoffs = HashMap::from([("page-session".to_string(), cutoff)]);
         let samples = HashMap::from([("page-session".to_string(), Some(100.0))]);
         assert!(console_event_is_replay_history(
@@ -24640,9 +24668,9 @@ return this.dataset.mainWorldOverride === "observed";
     }
     #[tokio::test]
     async fn console_replay_overlapping_windows_preserve_page_stream_and_waiter_events() {
-        let event_log = Arc::new(Mutex::new(CdpEventLog::new()));
+        let event_log = Arc::new(EventLogMutex::new(CdpEventLog::new()));
         let mut state = PageEventStreamState::for_session("page-session".to_string());
-        let requests = Arc::new(Mutex::new(NetworkRequestStore::new(0)));
+        let requests = Arc::new(NetworkRequestMutex::new(NetworkRequestStore::new(0)));
         for method in ["Runtime.consoleAPICalled", "Runtime.exceptionThrown"] {
             let (first_event, second_event, first_cutoff) = {
                 let mut log = event_log.lock().unwrap();
@@ -24821,7 +24849,7 @@ return this.dataset.mainWorldOverride === "observed";
         }));
         let cutoff = log.cursor();
         log.finalize_console_replay_cutoff("page-session", generation, cutoff);
-        let event_log = Arc::new(Mutex::new(log));
+        let event_log = Arc::new(EventLogMutex::new(log));
         let cutoffs = HashMap::from([("page-session".to_string(), cutoff)]);
         assert!(!console_event_is_replay_history_for_sample(
             &event,
@@ -24880,8 +24908,8 @@ return this.dataset.mainWorldOverride === "observed";
         });
         log.push(event);
         let retained = log.entries_since(0).remove(0).1;
-        let event_log = Arc::new(Mutex::new(log));
-        let requests = Arc::new(Mutex::new(NetworkRequestStore::new(0)));
+        let event_log = Arc::new(EventLogMutex::new(log));
+        let requests = Arc::new(NetworkRequestMutex::new(NetworkRequestStore::new(0)));
         let mut state = PageEventStreamState::new();
 
         process_page_observation_event(
@@ -25738,8 +25766,8 @@ return this.dataset.mainWorldOverride === "observed";
 
     #[test]
     fn network_request_mutation_is_idempotent_per_event_sequence() {
-        let event_log = Arc::new(Mutex::new(CdpEventLog::new()));
-        let requests = Arc::new(Mutex::new(NetworkRequestStore::new(10)));
+        let event_log = Arc::new(EventLogMutex::new(CdpEventLog::new()));
+        let requests = Arc::new(NetworkRequestMutex::new(NetworkRequestStore::new(10)));
         let mut stream_state = NetworkObservationState::new();
         let mut waiter_state = NetworkObservationState::new();
         let initial = json!({
@@ -25849,8 +25877,8 @@ return this.dataset.mainWorldOverride === "observed";
         });
         log.push(initial.clone());
         log.push(redirect.clone());
-        let event_log = Arc::new(Mutex::new(log));
-        let requests = Arc::new(Mutex::new(NetworkRequestStore::new(10)));
+        let event_log = Arc::new(EventLogMutex::new(log));
+        let requests = Arc::new(NetworkRequestMutex::new(NetworkRequestStore::new(10)));
         let mut consumer_a = NetworkObservationState::new();
         let mut consumer_b = NetworkObservationState::new();
 
@@ -25911,8 +25939,8 @@ return this.dataset.mainWorldOverride === "observed";
 
     #[test]
     fn combined_page_stream_releases_overlapping_responses_in_sequence_order() {
-        let event_log = Arc::new(Mutex::new(CdpEventLog::new()));
-        let requests = Arc::new(Mutex::new(NetworkRequestStore::new(20)));
+        let event_log = Arc::new(EventLogMutex::new(CdpEventLog::new()));
+        let requests = Arc::new(NetworkRequestMutex::new(NetworkRequestStore::new(20)));
         let mut state = PageEventStreamState::new();
         let response = |request_id: &str, url: &str| {
             json!({
@@ -26137,7 +26165,7 @@ return this.dataset.mainWorldOverride === "observed";
             pending,
             Arc::new(Mutex::new(HashMap::new())),
             events,
-            Arc::new(Mutex::new(CdpEventLog::new())),
+            Arc::new(EventLogMutex::new(CdpEventLog::new())),
             Arc::new(Mutex::new(CdpTrafficLog::new())),
             Arc::new(Mutex::new(CdpRuntimeState::new(None))),
             Some(&detector),
@@ -26159,7 +26187,7 @@ return this.dataset.mainWorldOverride === "observed";
         pending.lock().unwrap().insert(1, sender);
         let detector = AtomicBool::new(true);
         let (events, _) = broadcast::channel(4);
-        let event_log = Arc::new(Mutex::new(CdpEventLog::new()));
+        let event_log = Arc::new(EventLogMutex::new(CdpEventLog::new()));
         let traffic_log = Arc::new(Mutex::new(CdpTrafficLog::new()));
         dispatch_cdp_payload_with_diagnostics(
             json!({"method": "Target.targetCreated", "params": {}}),
@@ -26201,7 +26229,7 @@ return this.dataset.mainWorldOverride === "observed";
             pending,
             Arc::new(Mutex::new(HashMap::new())),
             events,
-            Arc::new(Mutex::new(CdpEventLog::new())),
+            Arc::new(EventLogMutex::new(CdpEventLog::new())),
             Arc::new(Mutex::new(CdpTrafficLog::new())),
             Arc::new(Mutex::new(CdpRuntimeState::new(None))),
             Some(&detector),
@@ -27285,7 +27313,7 @@ struct CdpClient {
     pending: CdpPendingMap,
     outstanding: CdpOutstandingMap,
     events: broadcast::Sender<Value>,
-    event_log: Arc<Mutex<CdpEventLog>>,
+    event_log: Arc<EventLogMutex>,
     traffic_log: Arc<Mutex<CdpTrafficLog>>,
     runtime_state: Arc<Mutex<CdpRuntimeState>>,
     next_id: AtomicU64,
@@ -27593,23 +27621,23 @@ fn is_unreplayable_cdp_event(event: &Value) -> bool {
 }
 
 struct CdpRetentionGate {
-    write_lock: Mutex<()>,
+    write_lock: OrderedMutex<(), { lock_order::RETENTION_GATE }>,
     enabled: AtomicBool,
 }
 
 impl CdpRetentionGate {
     fn new() -> Self {
         Self {
-            write_lock: Mutex::new(()),
+            write_lock: OrderedMutex::new(()),
             enabled: AtomicBool::new(true),
         }
     }
 
-    fn lock_for_write(&self) -> Option<MutexGuard<'_, ()>> {
+    fn lock_for_write(&self) -> Option<OrderedMutexGuard<'_, ()>> {
         let guard = self.write_lock.lock().unwrap();
         self.enabled.load(Ordering::SeqCst).then_some(guard)
     }
-    fn lock_for_release(&self) -> MutexGuard<'_, ()> {
+    fn lock_for_release(&self) -> OrderedMutexGuard<'_, ()> {
         self.write_lock.lock().unwrap()
     }
 
@@ -27630,7 +27658,7 @@ fn console_event_timestamp(event: &Value) -> Option<f64> {
 
 fn console_event_is_replay_history(
     event: &Value,
-    event_log: &Arc<Mutex<CdpEventLog>>,
+    event_log: &Arc<EventLogMutex>,
     replay_until: &HashMap<String, u64>,
     replay_clock_samples: &HashMap<String, Option<f64>>,
 ) -> bool {
@@ -27648,7 +27676,7 @@ fn console_event_is_replay_history(
 
 fn console_event_is_replay_history_for_sample(
     event: &Value,
-    event_log: &Arc<Mutex<CdpEventLog>>,
+    event_log: &Arc<EventLogMutex>,
     replay_until: &HashMap<String, u64>,
     session_id: &str,
     replay_clock_sample: Option<Option<f64>>,
@@ -28003,7 +28031,7 @@ fn dispatch_cdp_payload_with_diagnostics(
     pending: CdpPendingMap,
     outstanding: CdpOutstandingMap,
     events: broadcast::Sender<Value>,
-    event_log: Arc<Mutex<CdpEventLog>>,
+    event_log: Arc<EventLogMutex>,
     traffic_log: Arc<Mutex<CdpTrafficLog>>,
     runtime_state: Arc<Mutex<CdpRuntimeState>>,
     playwright_like_first_reply: Option<&AtomicBool>,
@@ -28082,7 +28110,7 @@ fn dispatch_cdp_payload(
     payload: Value,
     pending: CdpPendingMap,
     events: broadcast::Sender<Value>,
-    event_log: Arc<Mutex<CdpEventLog>>,
+    event_log: Arc<EventLogMutex>,
 ) {
     dispatch_cdp_payload_with_diagnostics(
         payload,
@@ -28100,7 +28128,7 @@ fn close_pending_cdp_commands(
     pending: CdpPendingMap,
     outstanding: CdpOutstandingMap,
     traffic_log: Arc<Mutex<CdpTrafficLog>>,
-    event_log: Arc<Mutex<CdpEventLog>>,
+    event_log: Arc<EventLogMutex>,
 ) {
     let retention_gate = event_log.lock().unwrap().retention_gate.clone();
     let Some(_retention_guard) = retention_gate.lock_for_write() else {
@@ -28432,7 +28460,7 @@ impl CdpClient {
         let outstanding_reader = Arc::clone(&outstanding);
         let (events, _) = broadcast::channel(4096);
         let events_reader = events.clone();
-        let event_log = Arc::new(Mutex::new(CdpEventLog::new()));
+        let event_log = Arc::new(EventLogMutex::new(CdpEventLog::new()));
         let event_log_writer = Arc::clone(&event_log);
         let event_log_reader = Arc::clone(&event_log);
         let traffic_log = Arc::new(Mutex::new(CdpTrafficLog::new()));
@@ -28570,7 +28598,7 @@ impl CdpClient {
         let outstanding_dispatcher = Arc::clone(&outstanding);
         let (events, _) = broadcast::channel(4096);
         let events_dispatcher = events.clone();
-        let event_log = Arc::new(Mutex::new(CdpEventLog::new()));
+        let event_log = Arc::new(EventLogMutex::new(CdpEventLog::new()));
         let event_log_writer = Arc::clone(&event_log);
         let event_log_dispatcher = Arc::clone(&event_log);
         let traffic_log = Arc::new(Mutex::new(CdpTrafficLog::new()));
@@ -29381,7 +29409,7 @@ impl BrowserKeyboardPlatformState {
 
 #[derive(Default)]
 struct AttachedPageRegistry {
-    entries: Mutex<HashMap<String, AttachedPageEntry>>,
+    entries: OrderedMutex<HashMap<String, AttachedPageEntry>, { lock_order::ATTACHED_PAGES }>,
     next_generation: AtomicU64,
 }
 
@@ -30294,7 +30322,7 @@ struct IframeSetupTaskEntry {
 }
 
 struct IframeSetupTaskRegistry {
-    handles: Mutex<HashMap<u64, IframeSetupTaskEntry>>,
+    handles: OrderedMutex<HashMap<u64, IframeSetupTaskEntry>, { lock_order::IFRAME_SETUP_TASKS }>,
     next_token: AtomicU64,
     permits: Arc<tokio::sync::Semaphore>,
     auto_attach_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
@@ -30303,7 +30331,7 @@ struct IframeSetupTaskRegistry {
 impl Default for IframeSetupTaskRegistry {
     fn default() -> Self {
         Self {
-            handles: Mutex::new(HashMap::new()),
+            handles: OrderedMutex::new(HashMap::new()),
             next_token: AtomicU64::new(1),
             permits: Arc::new(tokio::sync::Semaphore::new(
                 MAX_CONCURRENT_ATTACHED_IFRAME_SETUPS,
@@ -30349,16 +30377,19 @@ struct PageInner {
     registry_generation: u64,
     session_id: String,
     context_id: Option<String>,
-    main_frame_id: Mutex<Option<String>>,
-    navigation_transition_lock: Mutex<NavigationTransitionState>,
-    frame_state: Mutex<PageFrameState>,
+    main_frame_id: OrderedMutex<Option<String>, { lock_order::MAIN_FRAME_ID }>,
+    navigation_transition_lock:
+        OrderedMutex<NavigationTransitionState, { lock_order::NAVIGATION_TRANSITION }>,
+    frame_state: OrderedMutex<PageFrameState, { lock_order::FRAME_STATE }>,
     iframe_setup_tasks: IframeSetupTaskRegistry,
-    network_requests: Arc<Mutex<NetworkRequestStore>>,
-    console_records: Mutex<ConsoleRecordStore>,
+    network_requests: Arc<NetworkRequestMutex>,
+    console_records: OrderedMutex<ConsoleRecordStore, { lock_order::CONSOLE_RECORDS }>,
     console_capture: ConsoleCaptureState,
-    console_replay_until_event_cursor: Mutex<HashMap<String, u64>>,
+    console_replay_until_event_cursor:
+        OrderedMutex<HashMap<String, u64>, { lock_order::CONSOLE_REPLAY_CURSORS }>,
     observation_event_cursor: AtomicU64,
-    native_network_records: Mutex<NativeNetworkRecordStore>,
+    native_network_records:
+        OrderedMutex<NativeNetworkRecordStore, { lock_order::NATIVE_NETWORK_RECORDS }>,
     event_stream_start_cursor: u64,
     background_override_active: Arc<AtomicBool>,
     screenshot_lock: Arc<tokio::sync::Mutex<()>>,
@@ -33202,11 +33233,11 @@ struct PyNetworkEventWaiter {
     browser: Arc<BrowserInner>,
     page: Arc<PageInner>,
     receiver: Mutex<Option<broadcast::Receiver<Value>>>,
-    event_log: Arc<Mutex<CdpEventLog>>,
+    event_log: Arc<EventLogMutex>,
     cursor: Mutex<u64>,
     session_id: String,
     kind: String,
-    requests: Arc<Mutex<NetworkRequestStore>>,
+    requests: Arc<NetworkRequestMutex>,
 }
 
 #[cfg(feature = "python")]
@@ -33215,10 +33246,10 @@ struct PyPageEventStream {
     page: Arc<PageInner>,
     browser: Arc<BrowserInner>,
     receiver: Arc<Mutex<Option<broadcast::Receiver<Value>>>>,
-    event_log: Arc<Mutex<CdpEventLog>>,
+    event_log: Arc<EventLogMutex>,
     cursor: Arc<Mutex<u64>>,
     session_id: String,
-    requests: Arc<Mutex<NetworkRequestStore>>,
+    requests: Arc<NetworkRequestMutex>,
     state: Arc<Mutex<Option<PageEventStreamState>>>,
     pending_batch: Arc<Mutex<Option<PendingPageEventBatch>>>,
     close_tx: watch::Sender<bool>,
@@ -33284,8 +33315,8 @@ struct PageEventStreamLease {
     receiver_slot: Arc<Mutex<Option<broadcast::Receiver<Value>>>>,
     state_slot: Arc<Mutex<Option<PageEventStreamState>>>,
     cursor_slot: Arc<Mutex<u64>>,
-    requests: Arc<Mutex<NetworkRequestStore>>,
-    working_requests: Arc<Mutex<NetworkRequestStore>>,
+    requests: Arc<NetworkRequestMutex>,
+    working_requests: Arc<NetworkRequestMutex>,
     page: Option<Arc<PageInner>>,
     restored: Option<watch::Sender<bool>>,
 }
@@ -33479,11 +33510,7 @@ impl PageEventStreamState {
         (receiver, event_cursor, page_state)
     }
 
-    fn sync_replay_windows_for_event(
-        &mut self,
-        event: &Value,
-        event_log: &Arc<Mutex<CdpEventLog>>,
-    ) {
+    fn sync_replay_windows_for_event(&mut self, event: &Value, event_log: &Arc<EventLogMutex>) {
         if !matches!(
             event.get("method").and_then(Value::as_str),
             Some(
@@ -33644,7 +33671,7 @@ struct PyDialogEventWaiter {
 struct PyConsoleEventWaiter {
     browser: Arc<BrowserInner>,
     receiver: Mutex<Option<broadcast::Receiver<Value>>>,
-    event_log: Arc<Mutex<CdpEventLog>>,
+    event_log: Arc<EventLogMutex>,
     session_id: String,
     event_cursor: Mutex<u64>,
     replay_until: HashMap<String, u64>,
@@ -33704,7 +33731,7 @@ struct PyWorkerEventWaiter {
     browser: Arc<BrowserInner>,
     page: Arc<PageInner>,
     receiver: Mutex<Option<broadcast::Receiver<Value>>>,
-    event_log: Arc<Mutex<CdpEventLog>>,
+    event_log: Arc<EventLogMutex>,
     event_cursor: Mutex<u64>,
 }
 
@@ -33713,7 +33740,7 @@ struct PyWorkerEventWaiter {
 struct PyWorkerCloseEventWaiter {
     browser: Arc<BrowserInner>,
     receiver: Mutex<Option<broadcast::Receiver<Value>>>,
-    event_log: Arc<Mutex<CdpEventLog>>,
+    event_log: Arc<EventLogMutex>,
     event_cursor: Mutex<u64>,
     target_id: String,
     session_id: String,
@@ -44998,7 +45025,9 @@ impl PyPageEventStream {
         let close_rx = self.close_tx.subscribe();
         let alive_rx = browser.client.alive_tx.subscribe();
         let timeout = BrowserInner::command_timeout(timeout_ms);
-        let working_requests = Arc::new(Mutex::new(self.requests.lock().unwrap().clone()));
+        let working_requests = Arc::new(NetworkRequestMutex::new(
+            self.requests.lock().unwrap().clone(),
+        ));
         let wait_state = Arc::new(PageEventStreamWaitState::new());
         *self.active_wait.lock().unwrap() = Some(Arc::clone(&wait_state));
         let cancel_wait_state = Arc::clone(&wait_state);
@@ -46213,7 +46242,7 @@ pub struct RustwrightNavigationHarness {
     write_rx: mpsc::UnboundedReceiver<CdpOutgoing>,
     pending: CdpPendingMap,
     events: broadcast::Sender<Value>,
-    event_log: Arc<Mutex<CdpEventLog>>,
+    event_log: Arc<EventLogMutex>,
 }
 
 impl RustwrightNavigationHarness {
@@ -46221,7 +46250,7 @@ impl RustwrightNavigationHarness {
         let (write_tx, write_rx) = mpsc::unbounded_channel();
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let (events, _) = broadcast::channel(event_capacity);
-        let event_log = Arc::new(Mutex::new(CdpEventLog::new()));
+        let event_log = Arc::new(EventLogMutex::new(CdpEventLog::new()));
         let (alive_tx, _) = watch::channel(true);
         let client = Arc::new(CdpClient {
             write_tx,
@@ -46260,16 +46289,16 @@ impl RustwrightNavigationHarness {
             registry_generation: 0,
             session_id: "page-session".to_owned(),
             context_id: None,
-            main_frame_id: Mutex::new(None),
-            navigation_transition_lock: Mutex::new(NavigationTransitionState::default()),
-            frame_state: Mutex::new(PageFrameState::new("page-session".to_owned())),
+            main_frame_id: OrderedMutex::new(None),
+            navigation_transition_lock: OrderedMutex::new(NavigationTransitionState::default()),
+            frame_state: OrderedMutex::new(PageFrameState::new("page-session".to_owned())),
             iframe_setup_tasks: IframeSetupTaskRegistry::default(),
-            network_requests: Arc::new(Mutex::new(NetworkRequestStore::new(0))),
-            console_records: Mutex::new(ConsoleRecordStore::default()),
+            network_requests: Arc::new(NetworkRequestMutex::new(NetworkRequestStore::new(0))),
+            console_records: OrderedMutex::new(ConsoleRecordStore::default()),
             console_capture: ConsoleCaptureState::default(),
-            console_replay_until_event_cursor: Mutex::new(HashMap::new()),
+            console_replay_until_event_cursor: OrderedMutex::new(HashMap::new()),
             observation_event_cursor: AtomicU64::new(0),
-            native_network_records: Mutex::new(NativeNetworkRecordStore::new(1)),
+            native_network_records: OrderedMutex::new(NativeNetworkRecordStore::new(1)),
             event_stream_start_cursor: 0,
             background_override_active: Arc::new(AtomicBool::new(false)),
             screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -46735,7 +46764,7 @@ impl NativeNavigationDetailQueue {
 /// Pull-based receiver for opt-in main-frame navigation details.
 pub struct RustwrightNavigationDetailReceiver {
     queue: Arc<NativeNavigationDetailQueue>,
-    event_log: Arc<Mutex<CdpEventLog>>,
+    event_log: Arc<EventLogMutex>,
     close_tx: watch::Sender<bool>,
 }
 
@@ -50451,18 +50480,18 @@ async fn attach_existing_page_unregistered(
                 registry_generation,
                 session_id: session_id.clone(),
                 context_id,
-                main_frame_id: Mutex::new(None),
-                navigation_transition_lock: Mutex::new(NavigationTransitionState::default()),
-                frame_state: Mutex::new(PageFrameState::new(session_id.clone())),
+                main_frame_id: OrderedMutex::new(None),
+                navigation_transition_lock: OrderedMutex::new(NavigationTransitionState::default()),
+                frame_state: OrderedMutex::new(PageFrameState::new(session_id.clone())),
                 iframe_setup_tasks: IframeSetupTaskRegistry::default(),
-                network_requests: Arc::new(Mutex::new(NetworkRequestStore::new(
+                network_requests: Arc::new(NetworkRequestMutex::new(NetworkRequestStore::new(
                     event_stream_start_cursor,
                 ))),
-                console_records: Mutex::new(ConsoleRecordStore::default()),
+                console_records: OrderedMutex::new(ConsoleRecordStore::default()),
                 console_capture: ConsoleCaptureState::default(),
-                console_replay_until_event_cursor: Mutex::new(HashMap::new()),
+                console_replay_until_event_cursor: OrderedMutex::new(HashMap::new()),
                 observation_event_cursor: AtomicU64::new(event_stream_start_cursor),
-                native_network_records: Mutex::new(NativeNetworkRecordStore::new(
+                native_network_records: OrderedMutex::new(NativeNetworkRecordStore::new(
                     browser.next_native_network_index.load(Ordering::SeqCst),
                 )),
                 event_stream_start_cursor,
@@ -53556,7 +53585,7 @@ mod native_console_record_tests {
         let (write_tx, mut write_rx) = mpsc::unbounded_channel();
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let (events, _) = broadcast::channel(8);
-        let event_log = Arc::new(Mutex::new(CdpEventLog::new()));
+        let event_log = Arc::new(EventLogMutex::new(CdpEventLog::new()));
         let (alive_tx, _) = watch::channel(true);
         let browser = Arc::new(BrowserInner {
             runtime: OwnedRuntime(None),
@@ -53594,16 +53623,16 @@ mod native_console_record_tests {
             registry_generation: 1,
             session_id: "root-session".to_string(),
             context_id: None,
-            main_frame_id: Mutex::new(None),
-            navigation_transition_lock: Mutex::new(NavigationTransitionState::default()),
-            frame_state: Mutex::new(PageFrameState::new("root-session".to_string())),
+            main_frame_id: OrderedMutex::new(None),
+            navigation_transition_lock: OrderedMutex::new(NavigationTransitionState::default()),
+            frame_state: OrderedMutex::new(PageFrameState::new("root-session".to_string())),
             iframe_setup_tasks: IframeSetupTaskRegistry::default(),
-            network_requests: Arc::new(Mutex::new(NetworkRequestStore::new(0))),
-            console_records: Mutex::new(ConsoleRecordStore::default()),
+            network_requests: Arc::new(NetworkRequestMutex::new(NetworkRequestStore::new(0))),
+            console_records: OrderedMutex::new(ConsoleRecordStore::default()),
             console_capture: ConsoleCaptureState::default(),
-            console_replay_until_event_cursor: Mutex::new(HashMap::new()),
+            console_replay_until_event_cursor: OrderedMutex::new(HashMap::new()),
             observation_event_cursor: AtomicU64::new(0),
-            native_network_records: Mutex::new(NativeNetworkRecordStore::new(1)),
+            native_network_records: OrderedMutex::new(NativeNetworkRecordStore::new(1)),
             event_stream_start_cursor: 0,
             background_override_active: Arc::new(AtomicBool::new(false)),
             screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -56945,9 +56974,9 @@ fn apply_network_request_mutation(
 fn process_network_observation_event(
     seq: u64,
     event: &Value,
-    event_log: &Arc<Mutex<CdpEventLog>>,
+    event_log: &Arc<EventLogMutex>,
     session_id: &str,
-    requests: &Arc<Mutex<NetworkRequestStore>>,
+    requests: &Arc<NetworkRequestMutex>,
     track_responses: bool,
     state: &mut NetworkObservationState,
 ) -> Result<Option<(u64, &'static str, Value)>, u64> {
@@ -57099,10 +57128,10 @@ fn process_network_observation_event(
 fn process_network_wait_event(
     seq: u64,
     event: &Value,
-    event_log: &Arc<Mutex<CdpEventLog>>,
+    event_log: &Arc<EventLogMutex>,
     session_id: &str,
     kind: &str,
-    requests: &Arc<Mutex<NetworkRequestStore>>,
+    requests: &Arc<NetworkRequestMutex>,
     state: &mut NetworkObservationState,
 ) -> Result<Option<(u64, String)>, u64> {
     process_network_observation_event(
@@ -57133,9 +57162,9 @@ fn page_event_envelope(seq: u64, kind: &str, payload: Value) -> Value {
 fn process_page_observation_event(
     seq: u64,
     event: &Value,
-    event_log: &Arc<Mutex<CdpEventLog>>,
+    event_log: &Arc<EventLogMutex>,
     session_id: &str,
-    requests: &Arc<Mutex<NetworkRequestStore>>,
+    requests: &Arc<NetworkRequestMutex>,
     state: &mut PageEventStreamState,
 ) {
     process_page_observation_event_with_page(
@@ -57146,9 +57175,9 @@ fn process_page_observation_event(
 fn process_page_observation_event_with_page(
     seq: u64,
     event: &Value,
-    event_log: &Arc<Mutex<CdpEventLog>>,
+    event_log: &Arc<EventLogMutex>,
     session_id: &str,
-    requests: &Arc<Mutex<NetworkRequestStore>>,
+    requests: &Arc<NetworkRequestMutex>,
     state: &mut PageEventStreamState,
     page: Option<&PageInner>,
 ) {
@@ -57301,10 +57330,10 @@ const PAGE_EVENT_LOG_SCAN_CHUNK: usize = 256;
 
 async fn wait_for_page_event_batch(
     events: &mut broadcast::Receiver<Value>,
-    event_log: Arc<Mutex<CdpEventLog>>,
+    event_log: Arc<EventLogMutex>,
     cursor: &mut u64,
     session_id: &str,
-    requests: Arc<Mutex<NetworkRequestStore>>,
+    requests: Arc<NetworkRequestMutex>,
     state: &mut PageEventStreamState,
     page: &PageInner,
     mut close_rx: watch::Receiver<bool>,
@@ -57505,11 +57534,11 @@ async fn wait_for_page_event_batch(
 
 async fn wait_for_network_event(
     events: &mut broadcast::Receiver<Value>,
-    event_log: Arc<Mutex<CdpEventLog>>,
+    event_log: Arc<EventLogMutex>,
     cursor: u64,
     session_id: &str,
     kind: &str,
-    requests: Arc<Mutex<NetworkRequestStore>>,
+    requests: Arc<NetworkRequestMutex>,
     page: Arc<PageInner>,
     timeout: Duration,
 ) -> (RwResult<String>, u64) {
@@ -57941,7 +57970,7 @@ async fn process_console_wait_event(
     event: Value,
     event_cursor: &mut u64,
     _replay_start_cursor: u64,
-    event_log: &Arc<Mutex<CdpEventLog>>,
+    event_log: &Arc<EventLogMutex>,
     session_id: &str,
     replay_until: &HashMap<String, u64>,
     replay_clock_samples: &HashMap<String, Option<f64>>,
@@ -58080,7 +58109,7 @@ async fn process_console_wait_event(
 }
 async fn wait_for_console_event(
     events: &mut broadcast::Receiver<Value>,
-    event_log: Arc<Mutex<CdpEventLog>>,
+    event_log: Arc<EventLogMutex>,
     browser: Arc<BrowserInner>,
     session_id: &str,
     mut event_cursor: u64,
@@ -58869,7 +58898,7 @@ fn worker_from_attachment_event(
 #[cfg(feature = "python")]
 async fn wait_for_worker(
     events: &mut broadcast::Receiver<Value>,
-    event_log: Arc<Mutex<CdpEventLog>>,
+    event_log: Arc<EventLogMutex>,
     mut event_cursor: u64,
     browser: Arc<BrowserInner>,
     page: Arc<PageInner>,
@@ -59069,7 +59098,7 @@ async fn wait_for_service_worker(
 
 async fn wait_for_worker_close(
     events: &mut broadcast::Receiver<Value>,
-    event_log: Arc<Mutex<CdpEventLog>>,
+    event_log: Arc<EventLogMutex>,
     mut event_cursor: u64,
     target_id: &str,
     session_id: &str,
@@ -59407,7 +59436,7 @@ fn request_from_event(event: &Value, redirected_from: Option<Value>) -> Option<V
 
 fn response_from_event(
     event: &Value,
-    requests: &Arc<Mutex<NetworkRequestStore>>,
+    requests: &Arc<NetworkRequestMutex>,
     response_extra: Option<&Value>,
 ) -> Option<Value> {
     let params = event.get("params")?;
@@ -59484,7 +59513,7 @@ fn apply_response_extra_info(payload: &mut Value, response_extra: &Value) {
 
 fn request_lifecycle_from_event(
     event: &Value,
-    requests: &Arc<Mutex<NetworkRequestStore>>,
+    requests: &Arc<NetworkRequestMutex>,
     failure_text: Option<String>,
 ) -> Option<Value> {
     let params = event.get("params")?;
