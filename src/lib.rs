@@ -16862,6 +16862,28 @@ return this.dataset.mainWorldOverride === "observed";
     }
 
     #[tokio::test]
+    async fn a_dialog_that_opens_as_events_storm_by_is_reported_once() {
+        let harness = navigation_test_harness(8);
+        let page = RustwrightPage {
+            inner: Arc::clone(&harness.page),
+        };
+        let events = page.events();
+        let dialog = json!({
+            "method": "Page.javascriptDialogOpening",
+            "sessionId": "page-session",
+            "params": { "type": "confirm", "message": "sure?" }
+        });
+        emit_before_storm(&harness, dialog);
+        let event = events.recv_timeout(Duration::from_secs(5));
+        let Some(RustwrightPageEvent::Dialog { kind, message, .. }) = event else {
+            panic!("the dialog was never reported, but {event:?}");
+        };
+        assert_eq!((kind, &*message), (RustwrightDialogKind::Confirm, "sure?"));
+        harness.emit(json!({ "method": "Test.storm" }));
+        assert!(events.recv_timeout(Duration::from_millis(100)).is_none());
+    }
+
+    #[tokio::test]
     async fn a_popup_that_closes_as_events_storm_by_is_let_go_of() {
         let mut harness = navigation_test_harness(8);
         let browser = Arc::clone(&harness.page.browser);
@@ -47888,6 +47910,8 @@ impl RustwrightPage {
         let task_queue = Arc::clone(&queue);
         let (close_tx, mut close_rx) = watch::channel(false);
         self.inner.browser.runtime.handle().spawn(async move {
+            // Where the last dialog that was reported opened.
+            let mut dialog_cursor = None;
             loop {
                 let received = tokio::select! {
                     event = events.recv() => event.map(Ok),
@@ -47911,7 +47935,14 @@ impl RustwrightPage {
                     }
                     Err(broadcast::error::RecvError::Lagged(count)) => {
                         task_queue.record_upstream_drop(count);
-                        continue;
+                        // A page goes no further until its dialog is answered.
+                        let dialog = page
+                            .upgrade()
+                            .and_then(|page| open_dialog_event(&page, dialog_cursor));
+                        let Some(dialog) = dialog else {
+                            continue;
+                        };
+                        dialog
                     }
                     Err(broadcast::error::RecvError::Closed) => {
                         task_queue.close();
@@ -47922,6 +47953,16 @@ impl RustwrightPage {
                     task_queue.close();
                     break;
                 };
+                if event.get("method").and_then(Value::as_str)
+                    == Some("Page.javascriptDialogOpening")
+                    && event.get("sessionId").and_then(Value::as_str) == Some(&*page.session_id)
+                {
+                    let sequence = cdp_event_sequence(&event);
+                    if dialog_cursor.is_some() && sequence <= dialog_cursor {
+                        continue;
+                    }
+                    dialog_cursor = sequence;
+                }
                 if let Some((event, terminal)) = native_page_event_from_cdp(&page, &event) {
                     task_queue.push(event, terminal);
                     if terminal {
@@ -60507,6 +60548,20 @@ async fn wait_for_worker_close(
             }
         }
     }
+}
+
+/// The event of the dialog that a page waits on, if it opened after the cursor.
+fn open_dialog_event(page: &PageInner, cursor: Option<u64>) -> Option<Value> {
+    let event_log = page.browser.client.event_log.lock().unwrap();
+    let (sequence, dialog) = event_log.active_dialogs.get(&page.session_id)?;
+    (Some(*sequence) > cursor).then(|| {
+        json!({
+            "method": "Page.javascriptDialogOpening",
+            "sessionId": page.session_id,
+            "params": { "type": dialog["type"], "message": dialog["message"] },
+            "__rustwright_cdp_event_seq": sequence,
+        })
+    })
 }
 
 fn dialog_from_event(event: &Value) -> Option<Value> {
