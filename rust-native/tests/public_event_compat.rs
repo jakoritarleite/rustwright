@@ -10,6 +10,7 @@ fn exhaustive(event: PageEvent) -> &'static str {
         PageEvent::Closed => "closed",
         PageEvent::Navigated { url: _ } => "navigated",
         PageEvent::ScreencastFrame { .. } => "screencastframe",
+        PageEvent::Popup { .. } => "popup",
     }
 }
 

@@ -574,6 +574,12 @@ pub enum PageEvent {
         data: String,
         metadata: Value,
     },
+    /// A page this one opened, as with `window.open` or a link into a new
+    /// window. It is attached and loading, and closed by [`Page::close`] or by
+    /// either page. [`Browser::pages`] lists it too.
+    Popup {
+        page: Page,
+    },
 }
 
 /// Pull-based page event subscription.
@@ -639,7 +645,7 @@ impl EventReceiver {
 }
 
 /// A page controlled through the shared Rust CDP core.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Page {
     inner: rustwright_core::RustwrightPage,
 }
@@ -1561,6 +1567,9 @@ fn map_page_event(event: rustwright_core::RustwrightPageEvent) -> PageEvent {
             data,
             metadata,
         },
+        rustwright_core::RustwrightPageEvent::Popup { page } => PageEvent::Popup {
+            page: Page { inner: page },
+        },
     }
 }
 
@@ -1691,6 +1700,7 @@ mod tests {
                 PageEvent::Closed => "closed",
                 PageEvent::Navigated { url: _ } => "navigated",
                 PageEvent::ScreencastFrame { .. } => "screencastframe",
+                PageEvent::Popup { .. } => "popup",
             }
         }
 

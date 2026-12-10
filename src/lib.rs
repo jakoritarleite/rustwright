@@ -13,7 +13,7 @@ use std::os::unix::io::{FromRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 #[cfg(feature = "test-support")]
 use std::sync::LazyLock;
 #[cfg(feature = "python")]
@@ -3619,6 +3619,7 @@ mod tests {
                 mouse_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
                 fill_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
                 screencast: Mutex::new(None),
+                popups: PagePopups::default(),
                 default_timeouts: Mutex::new(DefaultTimeoutRegister::default()),
                 lifecycle: Arc::new(CloseLifecycle::new()),
                 target_closed: AtomicBool::new(false),
@@ -5667,6 +5668,7 @@ multiline-compatible = """4.5.6"""
                 mouse_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
                 fill_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
                 screencast: Mutex::new(None),
+                popups: PagePopups::default(),
                 default_timeouts: Mutex::new(DefaultTimeoutRegister::default()),
                 lifecycle: Arc::new(CloseLifecycle::new()),
                 target_closed: AtomicBool::new(false),
@@ -5828,6 +5830,7 @@ multiline-compatible = """4.5.6"""
                 mouse_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
                 fill_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
                 screencast: Mutex::new(None),
+                popups: PagePopups::default(),
                 default_timeouts: Mutex::new(DefaultTimeoutRegister::default()),
                 lifecycle: Arc::new(CloseLifecycle::new()),
                 target_closed: AtomicBool::new(false),
@@ -6525,6 +6528,7 @@ multiline-compatible = """4.5.6"""
                 mouse_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
                 fill_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
                 screencast: Mutex::new(None),
+                popups: PagePopups::default(),
                 default_timeouts: Mutex::new(DefaultTimeoutRegister::default()),
                 lifecycle: Arc::new(CloseLifecycle::new()),
                 target_closed: AtomicBool::new(false),
@@ -9596,6 +9600,7 @@ multiline-compatible = """4.5.6"""
             mouse_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
             fill_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
             screencast: Mutex::new(None),
+            popups: PagePopups::default(),
             default_timeouts: Mutex::new(DefaultTimeoutRegister::default()),
             lifecycle: Arc::new(CloseLifecycle::new()),
             target_closed: AtomicBool::new(false),
@@ -10568,6 +10573,7 @@ multiline-compatible = """4.5.6"""
                 mouse_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
                 fill_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
                 screencast: Mutex::new(None),
+                popups: PagePopups::default(),
                 default_timeouts: Mutex::new(DefaultTimeoutRegister::default()),
                 lifecycle: Arc::new(CloseLifecycle::new()),
                 target_closed: AtomicBool::new(false),
@@ -12870,6 +12876,7 @@ multiline-compatible = """4.5.6"""
             mouse_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
             fill_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
             screencast: Mutex::new(None),
+            popups: PagePopups::default(),
             default_timeouts: Mutex::new(DefaultTimeoutRegister::default()),
             lifecycle: Arc::new(CloseLifecycle::new()),
             target_closed: AtomicBool::new(false),
@@ -16808,6 +16815,40 @@ return this.dataset.mainWorldOverride === "observed";
                 .recv_timeout(Duration::from_secs(60))
                 .expect("a thread waits on a lock held by one that waits on it");
         }
+    }
+
+    #[tokio::test]
+    async fn a_new_page_that_no_page_opened_goes_on_and_is_let_go_of() {
+        let mut harness = navigation_test_harness(8);
+        let browser = Arc::clone(&harness.page.browser);
+        let attached = json!({
+            "method": "Target.attachedToTarget",
+            "params": {
+                "sessionId": "new-session",
+                "targetInfo": { "targetId": "new-target", "type": "page", "openerId": "unknown" },
+                "waitingForDebugger": true,
+            }
+        });
+        let starting = tokio::spawn(start_attached_target(
+            Arc::clone(&browser),
+            attached.clone(),
+            true,
+        ));
+        let resume = harness
+            .next_command("Runtime.runIfWaitingForDebugger")
+            .await;
+        assert_eq!(resume["sessionId"], "new-session");
+        harness.reply(&resume, json!({}));
+        let detach = harness.next_command("Target.detachFromTarget").await;
+        assert_eq!(detach["params"]["sessionId"], "new-session");
+        harness.reply(&detach, json!({}));
+        starting.await.unwrap();
+
+        // A caller attached to this one by itself, and goes on with it.
+        let mut callers = attached;
+        callers["params"]["waitingForDebugger"] = json!(false);
+        start_attached_target(browser, callers, true).await;
+        assert!(harness.write_rx.try_recv().is_err());
     }
 
     #[test]
@@ -21697,6 +21738,7 @@ return this.dataset.mainWorldOverride === "observed";
                 RustwrightPageEvent::Closed => "closed",
                 RustwrightPageEvent::Navigated { url: _ } => "navigated",
                 RustwrightPageEvent::ScreencastFrame { .. } => "screencastframe",
+                RustwrightPageEvent::Popup { .. } => "popup",
             }
         }
 
@@ -27523,6 +27565,7 @@ fn retained_cdp_event_params(method: &str, params: &Value) -> Option<Value> {
                             "url",
                             "openerId",
                             "parentFrameId",
+                            "browserContextId",
                         ],
                     ),
                     ("context", "Runtime.executionContextCreated") => {
@@ -29579,15 +29622,18 @@ impl AttachedPageRegistry {
         self.entries.lock().unwrap().clear();
     }
 
-    fn diagnostic_snapshot(&self) -> (Vec<AttachedPageDiagnostic>, usize) {
-        // Collected first: dropping the last handle to a page takes this lock again.
-        let attached = self
-            .entries
+    fn pages(&self) -> Vec<Arc<PageInner>> {
+        self.entries
             .lock()
             .unwrap()
             .values()
             .filter_map(|entry| entry.page.upgrade())
-            .collect::<Vec<_>>();
+            .collect()
+    }
+
+    fn diagnostic_snapshot(&self) -> (Vec<AttachedPageDiagnostic>, usize) {
+        // Collected first: dropping the last handle to a page takes the lock again.
+        let attached = self.pages();
         let mut pages = attached
             .iter()
             .map(|page| AttachedPageDiagnostic {
@@ -30401,6 +30447,45 @@ struct PageInner {
     crashed: AtomicBool,
     close_target_on_drop: AtomicBool,
     screencast: Mutex<Option<ScreencastStream>>,
+    popups: PagePopups,
+}
+
+/// The pop-ups a page opened, which stay attached for as long as they and it do.
+struct PagePopups {
+    open: Mutex<Vec<Arc<PageInner>>>,
+    opened: broadcast::Sender<Weak<PageInner>>,
+    /// Whoever answers this page's own dialogs. One that nobody answers freezes
+    /// the page, and if it is a pop-up, often its opener too.
+    dialog_handlers: Arc<AtomicUsize>,
+}
+
+impl Default for PagePopups {
+    fn default() -> Self {
+        Self {
+            open: Mutex::new(Vec::new()),
+            opened: broadcast::channel(NATIVE_PAGE_EVENT_QUEUE_CAPACITY).0,
+            dialog_handlers: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+impl PagePopups {
+    fn add(&self, popup: Arc<PageInner>) {
+        let opened = Arc::downgrade(&popup);
+        self.open.lock().unwrap().push(popup);
+        let _ = self.opened.send(opened);
+    }
+
+    fn remove(&self, target_id: &str) {
+        let mut open = self.open.lock().unwrap();
+        let removed = open
+            .iter()
+            .position(|popup| popup.target_id == target_id)
+            .map(|index| open.swap_remove(index));
+        // The last handle to a page takes locks of its own as it goes.
+        drop(open);
+        drop(removed);
+    }
 }
 
 /// The connection that owns the active screencast's frames and acks.
@@ -45906,18 +45991,21 @@ fn launch_chromium_with_options_cancellation(
             return Err(error);
         }
     };
-    if let Err(error) = start_service_worker_stealth_auto_attach_cancelable(
+    let attached_targets = match start_target_auto_attach_cancelable(
         &runtime,
-        Arc::clone(&client),
+        &client,
         Duration::from_secs(5),
         cancel,
         startup_probe.as_deref(),
     ) {
-        client.close();
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(error);
-    }
+        Ok(attached_targets) => attached_targets,
+        Err(error) => {
+            client.close();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+    };
     let browser_probe = startup_probe.clone();
     startup_timing::measure_phase(
         startup_probe.as_deref(),
@@ -45939,6 +46027,7 @@ fn launch_chromium_with_options_cancellation(
                 attached_pages: AttachedPageRegistry::default(),
                 next_native_network_index: AtomicU64::new(1),
             });
+            spawn_attached_target_listener(&browser, attached_targets);
             if launch_was_cancelled(cancelled.as_ref()) {
                 let _ = close_browser_blocking(Arc::clone(&browser));
                 return Err(RwError::Message("browser launch was cancelled".to_string()));
@@ -46184,17 +46273,15 @@ fn connect_browser_over_cdp_cancelable(
     if let Some(options) = test_options {
         options.observe("Target.setAutoAttach", remaining);
     }
-    if let Err(error) = start_service_worker_stealth_auto_attach_cancelable(
-        &runtime,
-        Arc::clone(&client),
-        remaining,
-        cancel,
-        None,
-    ) {
-        client.close();
-        return Err(error);
-    }
-    Ok(Arc::new(BrowserInner {
+    let attached_targets =
+        match start_target_auto_attach_cancelable(&runtime, &client, remaining, cancel, None) {
+            Ok(attached_targets) => attached_targets,
+            Err(error) => {
+                client.close();
+                return Err(error);
+            }
+        };
+    let browser = Arc::new(BrowserInner {
         runtime: OwnedRuntime::new(runtime),
         client,
         startup_probe: None,
@@ -46208,7 +46295,9 @@ fn connect_browser_over_cdp_cancelable(
         lifecycle: Arc::new(CloseLifecycle::new()),
         attached_pages: AttachedPageRegistry::default(),
         next_native_network_index: AtomicU64::new(1),
-    }))
+    });
+    spawn_attached_target_listener(&browser, attached_targets);
+    Ok(browser)
 }
 
 fn duration_millis_u64(duration: Duration) -> u64 {
@@ -46229,6 +46318,15 @@ pub struct RustwrightBrowser {
 #[derive(Clone)]
 pub struct RustwrightPage {
     inner: Arc<PageInner>,
+}
+
+impl std::fmt::Debug for RustwrightPage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RustwrightPage")
+            .field("target_id", &self.inner.target_id)
+            .finish_non_exhaustive()
+    }
 }
 
 /// In-memory CDP transport for facade forwarding regressions.
@@ -46305,6 +46403,7 @@ impl RustwrightNavigationHarness {
             mouse_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
             fill_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
             screencast: Mutex::new(None),
+            popups: PagePopups::default(),
             default_timeouts: Mutex::new(DefaultTimeoutRegister::default()),
             lifecycle: Arc::new(CloseLifecycle::new()),
             target_closed: AtomicBool::new(false),
@@ -46659,6 +46758,10 @@ pub enum RustwrightPageEvent {
         data: String,
         metadata: Value,
     },
+    /// A page this one opened, already attached and loading.
+    Popup {
+        page: RustwrightPage,
+    },
 }
 
 struct NativePageEventQueueState {
@@ -46711,6 +46814,7 @@ impl NativePageEventQueue {
 pub struct RustwrightPageEventReceiver {
     queue: Arc<NativePageEventQueue>,
     close_tx: watch::Sender<bool>,
+    dialog_handlers: Arc<AtomicUsize>,
 }
 
 struct NativeNavigationDetailQueueState {
@@ -46861,6 +46965,7 @@ impl RustwrightPageEventReceiver {
 
 impl Drop for RustwrightPageEventReceiver {
     fn drop(&mut self) {
+        self.dialog_handlers.fetch_sub(1, Ordering::SeqCst);
         self.close_tx.send_replace(true);
     }
 }
@@ -47165,13 +47270,17 @@ impl RustwrightPage {
     pub fn events(&self) -> RustwrightPageEventReceiver {
         let queue = Arc::new(NativePageEventQueue::new());
         let page = Arc::downgrade(&self.inner);
+        let dialog_handlers = Arc::clone(&self.inner.popups.dialog_handlers);
+        dialog_handlers.fetch_add(1, Ordering::SeqCst);
+        let mut popups = self.inner.popups.opened.subscribe();
         let mut events = self.inner.browser.client.subscribe();
         let task_queue = Arc::clone(&queue);
         let (close_tx, mut close_rx) = watch::channel(false);
         self.inner.browser.runtime.handle().spawn(async move {
             loop {
                 let received = tokio::select! {
-                    event = events.recv() => event,
+                    event = events.recv() => event.map(Ok),
+                    popup = popups.recv() => popup.map(Err),
                     changed = close_rx.changed() => {
                         if changed.is_err() || *close_rx.borrow() {
                             task_queue.close();
@@ -47181,7 +47290,14 @@ impl RustwrightPage {
                     }
                 };
                 let event = match received {
-                    Ok(event) => event,
+                    Ok(Ok(event)) => event,
+                    Ok(Err(popup)) => {
+                        if let Some(inner) = popup.upgrade() {
+                            let page = RustwrightPage { inner };
+                            task_queue.push(RustwrightPageEvent::Popup { page }, false);
+                        }
+                        continue;
+                    }
                     Err(broadcast::error::RecvError::Lagged(count)) => {
                         task_queue.record_upstream_drop(count);
                         continue;
@@ -47203,7 +47319,11 @@ impl RustwrightPage {
                 }
             }
         });
-        RustwrightPageEventReceiver { queue, close_tx }
+        RustwrightPageEventReceiver {
+            queue,
+            close_tx,
+            dialog_handlers,
+        }
     }
 
     /// Subscribe to additive main-frame navigation details.
@@ -50256,6 +50376,15 @@ fn unquote_selector_argument(value: &str) -> String {
 }
 
 #[cfg(feature = "python")]
+impl PyPage {
+    /// One that was there already, whose dialogs Python answers from now on.
+    fn listed(inner: Arc<PageInner>) -> Self {
+        inner.popups.dialog_handlers.fetch_add(1, Ordering::SeqCst);
+        Self { inner }
+    }
+}
+
+#[cfg(feature = "python")]
 fn create_page(browser: Arc<BrowserInner>, context_id: Option<String>) -> RwResult<PyPage> {
     let browser_for_task = Arc::clone(&browser);
     browser
@@ -50469,59 +50598,77 @@ async fn attach_existing_page_unregistered(
         enable_page_iframe_auto_attach(&browser.client, &session_id, Duration::from_secs(5)),
     )
     .await?;
-    let page_inner = startup_timing::measure_phase_async(
+    let page = startup_timing::measure_phase_async(
         browser.startup_probe.as_deref(),
         startup_timing::Phase::PageStateAndFrameTree,
         Some(startup_timing::ParentPhase::PageCreate),
-        async {
-            let page_inner = Arc::new(PageInner {
-                browser: Arc::clone(&browser),
-                target_id,
-                registry_generation,
-                session_id: session_id.clone(),
-                context_id,
-                main_frame_id: OrderedMutex::new(None),
-                navigation_transition_lock: OrderedMutex::new(NavigationTransitionState::default()),
-                frame_state: OrderedMutex::new(PageFrameState::new(session_id.clone())),
-                iframe_setup_tasks: IframeSetupTaskRegistry::default(),
-                network_requests: Arc::new(NetworkRequestMutex::new(NetworkRequestStore::new(
-                    event_stream_start_cursor,
-                ))),
-                console_records: OrderedMutex::new(ConsoleRecordStore::default()),
-                console_capture: ConsoleCaptureState::default(),
-                console_replay_until_event_cursor: OrderedMutex::new(HashMap::new()),
-                observation_event_cursor: AtomicU64::new(event_stream_start_cursor),
-                native_network_records: OrderedMutex::new(NativeNetworkRecordStore::new(
-                    browser.next_native_network_index.load(Ordering::SeqCst),
-                )),
-                event_stream_start_cursor,
-                background_override_active: Arc::new(AtomicBool::new(false)),
-                screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
-                mouse_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
-                fill_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
-                screencast: Mutex::new(None),
-                default_timeouts: Mutex::new(DefaultTimeoutRegister::default()),
-                lifecycle: Arc::new(CloseLifecycle::new()),
-                target_closed: AtomicBool::new(false),
-                crashed: AtomicBool::new(false),
-                close_target_on_drop: AtomicBool::new(false),
-            });
-            start_page_frame_cache_tracking_with_subscription(
-                &page_inner,
-                page_events,
-                event_stream_start_cursor,
-                &session_id,
-            );
-            let _ =
-                ensure_frame_tree_session(&page_inner, &session_id, Duration::from_secs(5)).await;
-            Ok::<_, RwError>(page_inner)
-        },
+        track_attached_page(
+            Arc::clone(&browser),
+            target_id,
+            context_id,
+            registry_generation,
+            session_id,
+            page_events,
+            event_stream_start_cursor,
+        ),
     )
     .await?;
     Ok(UnregisteredPage {
-        page: page_inner,
+        page,
         session_guard,
     })
+}
+
+async fn track_attached_page(
+    browser: Arc<BrowserInner>,
+    target_id: String,
+    context_id: Option<String>,
+    registry_generation: u64,
+    session_id: String,
+    page_events: broadcast::Receiver<Value>,
+    event_stream_start_cursor: u64,
+) -> RwResult<Arc<PageInner>> {
+    let page_inner = Arc::new(PageInner {
+        browser: Arc::clone(&browser),
+        target_id,
+        registry_generation,
+        session_id: session_id.clone(),
+        context_id,
+        main_frame_id: OrderedMutex::new(None),
+        navigation_transition_lock: OrderedMutex::new(NavigationTransitionState::default()),
+        frame_state: OrderedMutex::new(PageFrameState::new(session_id.clone())),
+        iframe_setup_tasks: IframeSetupTaskRegistry::default(),
+        network_requests: Arc::new(NetworkRequestMutex::new(NetworkRequestStore::new(
+            event_stream_start_cursor,
+        ))),
+        console_records: OrderedMutex::new(ConsoleRecordStore::default()),
+        console_capture: ConsoleCaptureState::default(),
+        console_replay_until_event_cursor: OrderedMutex::new(HashMap::new()),
+        observation_event_cursor: AtomicU64::new(event_stream_start_cursor),
+        native_network_records: OrderedMutex::new(NativeNetworkRecordStore::new(
+            browser.next_native_network_index.load(Ordering::SeqCst),
+        )),
+        event_stream_start_cursor,
+        background_override_active: Arc::new(AtomicBool::new(false)),
+        screenshot_lock: Arc::new(tokio::sync::Mutex::new(())),
+        mouse_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
+        fill_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
+        screencast: Mutex::new(None),
+        popups: PagePopups::default(),
+        default_timeouts: Mutex::new(DefaultTimeoutRegister::default()),
+        lifecycle: Arc::new(CloseLifecycle::new()),
+        target_closed: AtomicBool::new(false),
+        crashed: AtomicBool::new(false),
+        close_target_on_drop: AtomicBool::new(false),
+    });
+    start_page_frame_cache_tracking_with_subscription(
+        &page_inner,
+        page_events,
+        event_stream_start_cursor,
+        &session_id,
+    );
+    let _ = ensure_frame_tree_session(&page_inner, &session_id, Duration::from_secs(5)).await;
+    Ok(page_inner)
 }
 
 #[cfg(feature = "python")]
@@ -50564,20 +50711,24 @@ async fn enable_page_iframe_auto_attach(
     client
         .send(
             "Target.setAutoAttach",
-            json!({
-                "autoAttach": true,
-                "waitForDebuggerOnStart": false,
-                "flatten": true,
-                "filter": [
-                    { "type": "iframe", "exclude": false },
-                    { "exclude": true },
-                ],
-            }),
+            iframe_auto_attach_params(),
             Some(session_id),
             timeout,
         )
         .await?;
     Ok(())
+}
+
+fn iframe_auto_attach_params() -> Value {
+    json!({
+        "autoAttach": true,
+        "waitForDebuggerOnStart": false,
+        "flatten": true,
+        "filter": [
+            { "type": "iframe", "exclude": false },
+            { "exclude": true },
+        ],
+    })
 }
 
 async fn enable_worker_auto_attach(
@@ -51076,6 +51227,7 @@ fn register_attached_iframe_session_at_sequence(
     Ok(Some(session_pin))
 }
 
+const POPUP_START_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_ATTACHED_SESSION_DOMAINS: [&str; 3] = ["Page.enable", "DOM.enable", "Network.enable"];
 
 async fn initialize_attached_page_session(
@@ -52838,17 +52990,19 @@ fn reset_page_history_after_unreplayable_locked(page: &PageInner, sequence: u64)
         .mark_all_frame_caches_dirty();
 }
 fn is_page_target_close_event(page: &PageInner, event: &Value) -> bool {
+    is_target_close_event(&page.target_id, &page.session_id, event)
+}
+
+fn is_target_close_event(target_id: &str, session_id: &str, event: &Value) -> bool {
     match event.get("method").and_then(Value::as_str) {
         Some("Target.targetDestroyed") => {
-            event.pointer("/params/targetId").and_then(Value::as_str)
-                == Some(page.target_id.as_str())
+            event.pointer("/params/targetId").and_then(Value::as_str) == Some(target_id)
         }
         Some("Inspector.detached") => {
-            event.get("sessionId").and_then(Value::as_str) == Some(page.session_id.as_str())
+            event.get("sessionId").and_then(Value::as_str) == Some(session_id)
         }
         Some("Target.detachedFromTarget") => {
-            event.pointer("/params/sessionId").and_then(Value::as_str)
-                == Some(page.session_id.as_str())
+            event.pointer("/params/sessionId").and_then(Value::as_str) == Some(session_id)
         }
         _ => false,
     }
@@ -53639,6 +53793,7 @@ mod native_console_record_tests {
             mouse_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
             fill_dispatch_lock: Arc::new(tokio::sync::Mutex::new(())),
             screencast: Mutex::new(None),
+            popups: PagePopups::default(),
             default_timeouts: Mutex::new(DefaultTimeoutRegister::default()),
             lifecycle: Arc::new(CloseLifecycle::new()),
             target_closed: AtomicBool::new(false),
@@ -54877,37 +55032,40 @@ async fn refresh_page_frame_tree(page: &Arc<PageInner>, timeout: Duration) -> Rw
     Ok(())
 }
 
-async fn install_stealth_defaults(browser: &BrowserInner, session_id: &str) -> RwResult<()> {
+async fn stealth_user_agent_override(browser: &BrowserInner) -> RwResult<Value> {
     let cached_override = browser.stealth_user_agent_override.lock().unwrap().clone();
-    let user_agent_override = if let Some(cached_override) = cached_override {
-        cached_override
-    } else {
-        let version = browser
-            .client
-            .send(
-                "Browser.getVersion",
-                json!({}),
-                None,
-                Duration::from_secs(5),
-            )
-            .await?;
-        browser.keyboard_platform.set_once_from_version(&version);
-        let override_value = version
-            .get("userAgent")
-            .and_then(Value::as_str)
-            .map(|user_agent| {
-                let user_agent = user_agent.replace("HeadlessChrome/", "Chrome/");
-                let user_agent_metadata = stealth_user_agent_metadata(&user_agent, None);
-                json!({
-                    "userAgent": user_agent,
-                    "acceptLanguage": "en-US,en",
-                    "userAgentMetadata": user_agent_metadata,
-                })
+    if let Some(cached_override) = cached_override {
+        return Ok(cached_override);
+    }
+    let version = browser
+        .client
+        .send(
+            "Browser.getVersion",
+            json!({}),
+            None,
+            Duration::from_secs(5),
+        )
+        .await?;
+    browser.keyboard_platform.set_once_from_version(&version);
+    let override_value = version
+        .get("userAgent")
+        .and_then(Value::as_str)
+        .map(|user_agent| {
+            let user_agent = user_agent.replace("HeadlessChrome/", "Chrome/");
+            let user_agent_metadata = stealth_user_agent_metadata(&user_agent, None);
+            json!({
+                "userAgent": user_agent,
+                "acceptLanguage": "en-US,en",
+                "userAgentMetadata": user_agent_metadata,
             })
-            .unwrap_or(Value::Null);
-        *browser.stealth_user_agent_override.lock().unwrap() = Some(override_value.clone());
-        override_value
-    };
+        })
+        .unwrap_or(Value::Null);
+    *browser.stealth_user_agent_override.lock().unwrap() = Some(override_value.clone());
+    Ok(override_value)
+}
+
+async fn install_stealth_defaults(browser: &BrowserInner, session_id: &str) -> RwResult<()> {
+    let user_agent_override = stealth_user_agent_override(browser).await?;
     if !user_agent_override.is_null() {
         set_user_agent_override(
             &browser.client,
@@ -54958,14 +55116,31 @@ async fn install_worker_stealth_defaults(client: &CdpClient, session_id: &str) -
     Ok(())
 }
 
-fn start_service_worker_stealth_auto_attach_cancelable(
+/// The targets Chromium attaches this connection to by itself, as they come.
+struct AttachedTargets {
+    events: broadcast::Receiver<Value>,
+    cursor: u64,
+    /// Where those that were there already end.
+    new_targets_cursor: u64,
+}
+
+/// Has Chromium attach this connection to each new service worker and page, and
+/// hold each until told to go on, so that a service worker runs nothing before
+/// its stealth defaults are in and a pop-up loads nothing before its are.
+///
+/// Both types must be named. Chromium holds every pop-up there is once it holds
+/// anything, and tells nobody of the ones the filter leaves out. Those wait
+/// forever, along with the page that opened them when they share a process.
+fn start_target_auto_attach_cancelable(
     runtime: &tokio::runtime::Runtime,
-    client: Arc<CdpClient>,
+    client: &Arc<CdpClient>,
     timeout: Duration,
     cancel: Option<CancelToken>,
     startup_probe: Option<&startup_timing::StartupProbe>,
-) -> RwResult<()> {
+) -> RwResult<AttachedTargets> {
     let phase_started = startup_probe.map(|_| Instant::now());
+    // Before the command, which attaches to what there is already.
+    let (events, cursor) = client.subscribe_with_cursor();
     let result = runtime.block_on(cancelable(cancel, async {
         client
             .send(
@@ -54975,11 +55150,11 @@ fn start_service_worker_stealth_auto_attach_cancelable(
                     "waitForDebuggerOnStart": true,
                     "flatten": true,
                     "filter": [
-                        { "type": "page", "exclude": true },
                         { "type": "iframe", "exclude": true },
                         { "type": "worker", "exclude": true },
                         { "type": "shared_worker", "exclude": true },
                         { "type": "background_page", "exclude": true },
+                        { "type": "page", "exclude": false },
                         { "type": "service_worker", "exclude": false },
                     ],
                 }),
@@ -54987,70 +55162,359 @@ fn start_service_worker_stealth_auto_attach_cancelable(
                 timeout,
             )
             .await
-            .map(|_| ())
     }));
-    let phase_timing = phase_started.map(|started| (started, started.elapsed()));
-    if let Err(error) = result {
-        if let (Some(probe), Some((started, duration))) = (startup_probe, phase_timing) {
-            probe.record(
-                startup_timing::Phase::ServiceWorkerAutoAttach,
-                Some(startup_timing::ParentPhase::BrowserLaunch),
-                started,
-                duration,
-                startup_timing::Status::Error,
-            );
-        }
-        return Err(error);
+    if let (Some(probe), Some(started)) = (startup_probe, phase_started) {
+        probe.record(
+            startup_timing::Phase::ServiceWorkerAutoAttach,
+            Some(startup_timing::ParentPhase::BrowserLaunch),
+            started,
+            started.elapsed(),
+            match result {
+                Ok(_) => startup_timing::Status::Ok,
+                Err(_) => startup_timing::Status::Error,
+            },
+        );
     }
+    result?;
+    Ok(AttachedTargets {
+        events,
+        cursor,
+        new_targets_cursor: client.event_cursor(),
+    })
+}
 
-    let mut events = client.subscribe();
-    runtime.spawn(async move {
+fn spawn_attached_target_listener(browser: &Arc<BrowserInner>, targets: AttachedTargets) {
+    let AttachedTargets {
+        mut events,
+        mut cursor,
+        new_targets_cursor,
+    } = targets;
+    let client = Arc::clone(&browser.client);
+    let browser_ref = Arc::downgrade(browser);
+    browser.runtime.spawn(async move {
         loop {
-            let event = match events.recv().await {
-                Ok(event) => event,
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(_) => break,
+            let received = match events.recv().await {
+                Ok(event) => vec![(cdp_event_sequence(&event).unwrap_or(cursor), event)],
+                // One that was missed may be waiting for leave to go on.
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    client.event_log.lock().unwrap().entries_since(cursor)
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
             };
-            if event.get("method").and_then(Value::as_str) != Some("Target.attachedToTarget") {
-                continue;
+            for (sequence, event) in received {
+                if sequence < cursor {
+                    continue;
+                }
+                cursor = sequence.saturating_add(1);
+                if event.get("method").and_then(Value::as_str) != Some("Target.attachedToTarget") {
+                    continue;
+                }
+                let Some(browser) = browser_ref.upgrade() else {
+                    return;
+                };
+                let is_new = sequence >= new_targets_cursor;
+                tokio::spawn(start_attached_target(browser, event, is_new));
             }
-            let info = event.pointer("/params/targetInfo").unwrap_or(&Value::Null);
-            let Some(session_id) = event.pointer("/params/sessionId").and_then(Value::as_str)
-            else {
-                continue;
-            };
-            if info.get("type").and_then(Value::as_str) != Some("service_worker") {
+        }
+    });
+}
+
+async fn start_attached_target(browser: Arc<BrowserInner>, event: Value, is_new: bool) {
+    let Some(session_id) = event.pointer("/params/sessionId").and_then(Value::as_str) else {
+        return;
+    };
+    let info = event.pointer("/params/targetInfo").unwrap_or(&Value::Null);
+    let target_type = info.get("type").and_then(Value::as_str);
+    if target_type == Some("service_worker") {
+        let _ = install_worker_stealth_defaults(&browser.client, session_id).await;
+    }
+    // A session with a parent is that page's to keep or let go of.
+    if target_type != Some("page") || event.get("sessionId").is_some() {
+        let _ = resume_attached_target(&browser.client, session_id).await;
+        return;
+    }
+    // A new page that does not wait is one that a caller attached to by itself.
+    if is_new && event.pointer("/params/waitingForDebugger") != Some(&Value::Bool(true)) {
+        return;
+    }
+    let opener = info
+        .get("openerId")
+        .and_then(Value::as_str)
+        .and_then(|opener_id| popup_opener(&browser, opener_id));
+    if let Some(opener) = opener {
+        if adopt_popup(&browser, &opener, info, session_id)
+            .await
+            .unwrap_or(false)
+        {
+            return;
+        }
+    }
+    // Not a page's pop-up, or one that another caller is attaching to. Whoever
+    // wants it attaches to it by itself.
+    let _ = resume_attached_target(&browser.client, session_id).await;
+    let _ = browser
+        .client
+        .send(
+            "Target.detachFromTarget",
+            json!({ "sessionId": session_id }),
+            None,
+            Duration::from_secs(5),
+        )
+        .await;
+}
+
+async fn resume_attached_target(client: &CdpClient, session_id: &str) -> RwResult<Value> {
+    client
+        .send(
+            "Runtime.runIfWaitingForDebugger",
+            json!({}),
+            Some(session_id),
+            Duration::from_secs(5),
+        )
+        .await
+}
+
+/// The page that a frame's target belongs to, be it the page's own or a frame's
+/// in a process of its own.
+fn popup_opener(browser: &BrowserInner, opener_id: &str) -> Option<Arc<PageInner>> {
+    browser.attached_pages.pages().into_iter().find(|page| {
+        page.target_id == opener_id
+            || page
+                .frame_state
+                .lock()
+                .unwrap()
+                .owns_frame_target(opener_id)
+    })
+}
+
+/// Takes a pop-up as a page, over the session Chromium attached to it. `false`
+/// if another caller has it, or is about to.
+async fn adopt_popup(
+    browser: &Arc<BrowserInner>,
+    opener: &Arc<PageInner>,
+    info: &Value,
+    session_id: &str,
+) -> RwResult<bool> {
+    let Some(target_id) = info.get("targetId").and_then(Value::as_str) else {
+        return Ok(false);
+    };
+    let AttachedPageReservation::Attach {
+        generation,
+        attach_lock,
+    } = browser.attached_pages.reserve(target_id)
+    else {
+        return Ok(false);
+    };
+    // Not waited for: whoever has it may be waiting on the pop-up to go on.
+    let Ok(_attaching) = attach_lock.try_lock() else {
+        return Ok(false);
+    };
+    let AttachedPageClaim::Attach { generation } =
+        browser
+            .attached_pages
+            .claim_after_lock(target_id, generation, &attach_lock)
+    else {
+        return Ok(false);
+    };
+    let mut events = browser.client.subscribe();
+    // A dialog it opens as it starts would hold its start up too.
+    let started = tokio::select! {
+        started = tokio::time::timeout(
+            POPUP_START_TIMEOUT,
+            start_popup(browser, info, target_id, session_id, generation),
+        ) => started
+            .unwrap_or_else(|_| Err(RwError::Timeout(duration_millis_u64(POPUP_START_TIMEOUT)))),
+        _ = attend_popup(&browser.client, target_id, session_id, None, &mut events) => {
+            Err(RwError::Closed)
+        }
+    };
+    let registered = started.and_then(|page| {
+        match browser
+            .attached_pages
+            .register(target_id, &page, generation, &attach_lock)
+        {
+            AttachedPageRegistration::Registered => Ok(page),
+            _ => Err(RwError::Closed),
+        }
+    });
+    let page = match registered {
+        Ok(page) => page,
+        Err(error) => {
+            browser
+                .attached_pages
+                .remove_reservation(target_id, generation, &attach_lock);
+            return Err(error);
+        }
+    };
+    opener.popups.add(Arc::clone(&page));
+    let client = Arc::clone(&browser.client);
+    let popup = Arc::downgrade(&page);
+    let opener = Arc::downgrade(opener);
+    let target_id = target_id.to_string();
+    let session_id = session_id.to_string();
+    tokio::spawn(async move {
+        let end = attend_popup(&client, &target_id, &session_id, Some(&popup), &mut events).await;
+        match end {
+            PopupEnd::Closed => {
+                if let Some(opener) = opener.upgrade() {
+                    opener.popups.remove(&target_id);
+                }
+            }
+            PopupEnd::LetGo => {
                 let _ = client
                     .send(
-                        "Runtime.runIfWaitingForDebugger",
-                        json!({}),
-                        Some(session_id),
+                        "Target.detachFromTarget",
+                        json!({ "sessionId": session_id }),
+                        None,
                         Duration::from_secs(5),
                     )
                     .await;
+            }
+        }
+    });
+    Ok(true)
+}
+
+/// Sets a pop-up up as [`attach_existing_page`] does, and lets it go on.
+///
+/// It is sent all of it at once and then waited for, in that order, so that it
+/// holds from the pop-up's first request. A pop-up that does not share its
+/// opener's process answers nothing until it is let go on.
+async fn start_popup(
+    browser: &Arc<BrowserInner>,
+    info: &Value,
+    target_id: &str,
+    session_id: &str,
+    registry_generation: u64,
+) -> RwResult<Arc<PageInner>> {
+    let client = &browser.client;
+    let (page_events, event_stream_start_cursor) = client.subscribe_with_cursor();
+    let user_agent_override = stealth_user_agent_override(browser).await?;
+    let stealth_init_script = stealth_init_script();
+    let mut commands = DEFAULT_ATTACHED_SESSION_DOMAINS
+        .into_iter()
+        .map(|method| (method, json!({})))
+        .collect::<Vec<_>>();
+    commands.extend([
+        (
+            "Runtime.addBinding",
+            json!({ "name": ACTION_DISPATCH_BINDING_NAME }),
+        ),
+        (
+            "Emulation.setFocusEmulationEnabled",
+            json!({ "enabled": true }),
+        ),
+        (
+            "Page.setInterceptFileChooserDialog",
+            json!({ "enabled": true }),
+        ),
+    ]);
+    if !user_agent_override.is_null() {
+        commands.extend([
+            ("Network.setUserAgentOverride", user_agent_override.clone()),
+            ("Emulation.setUserAgentOverride", user_agent_override),
+        ]);
+    }
+    commands.extend([
+        (
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({ "source": stealth_init_script }),
+        ),
+        (
+            "Runtime.evaluate",
+            json!({ "expression": stealth_init_script, "returnByValue": true }),
+        ),
+        ("Target.setAutoAttach", iframe_auto_attach_params()),
+        ("Runtime.runIfWaitingForDebugger", json!({})),
+    ]);
+    let queued = commands
+        .into_iter()
+        .map(|(method, params)| {
+            client
+                .enqueue(method, params, Some(session_id), POPUP_START_TIMEOUT)
+                .map(|command| (method, command))
+        })
+        .collect::<RwResult<Vec<_>>>()?;
+    for (method, command) in queued {
+        if method == "Runtime.evaluate" {
+            // The document it runs in may be gone before it can answer.
+            tokio::spawn(command.wait());
+            continue;
+        }
+        command.wait().await?;
+    }
+    track_attached_page(
+        Arc::clone(browser),
+        target_id.to_string(),
+        info.get("browserContextId")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        registry_generation,
+        session_id.to_string(),
+        page_events,
+        event_stream_start_cursor,
+    )
+    .await
+}
+
+enum PopupEnd {
+    Closed,
+    /// Nobody has it as a page anymore.
+    LetGo,
+}
+
+/// Answers a pop-up's dialogs until it closes, whenever nobody else is there to.
+async fn attend_popup(
+    client: &CdpClient,
+    target_id: &str,
+    session_id: &str,
+    page: Option<&Weak<PageInner>>,
+    events: &mut broadcast::Receiver<Value>,
+) -> PopupEnd {
+    loop {
+        let event = match events.recv().await {
+            Ok(event) => Some(event),
+            Err(broadcast::error::RecvError::Lagged(_)) => None,
+            Err(broadcast::error::RecvError::Closed) => return PopupEnd::Closed,
+        };
+        if event
+            .as_ref()
+            .is_some_and(|event| is_target_close_event(target_id, session_id, event))
+        {
+            return PopupEnd::Closed;
+        }
+        if let Some(page) = page {
+            let Some(page) = page.upgrade() else {
+                return PopupEnd::LetGo;
+            };
+            if page.popups.dialog_handlers.load(Ordering::SeqCst) > 0 {
                 continue;
             }
-            let _ = install_worker_stealth_defaults(&client, session_id).await;
+        }
+        // One that was missed may have opened a dialog.
+        if event.is_some_and(|event| {
+            event.get("method").and_then(Value::as_str) != Some("Page.javascriptDialogOpening")
+        }) {
+            continue;
+        }
+        let accept = client
+            .event_log
+            .lock()
+            .unwrap()
+            .active_dialogs
+            .get(session_id)
+            .map(|(_, dialog)| dialog["type"] == "beforeunload");
+        if let Some(accept) = accept {
             let _ = client
                 .send(
-                    "Runtime.runIfWaitingForDebugger",
-                    json!({}),
+                    "Page.handleJavaScriptDialog",
+                    json!({ "accept": accept }),
                     Some(session_id),
                     Duration::from_secs(5),
                 )
                 .await;
         }
-    });
-    if let (Some(probe), Some((started, duration))) = (startup_probe, phase_timing) {
-        probe.record(
-            startup_timing::Phase::ServiceWorkerAutoAttach,
-            Some(startup_timing::ParentPhase::BrowserLaunch),
-            started,
-            duration,
-            startup_timing::Status::Ok,
-        );
     }
-    Ok(())
 }
 
 async fn set_user_agent_override(
@@ -58495,7 +58959,7 @@ async fn wait_for_popup_page(
                 return match attach_existing_page(browser, target_id.clone(), context_id, remaining)
                     .await
                 {
-                    Ok(inner) => Ok(PyPage { inner }),
+                    Ok(inner) => Ok(PyPage::listed(inner)),
                     Err(error) => {
                         seen_target_ids.lock().unwrap().remove(&target_id);
                         Err(error)
@@ -58663,7 +59127,7 @@ fn list_pages_for_context(
                 )
                 .await
                 {
-                    pages.push(PyPage { inner });
+                    pages.push(PyPage::listed(inner));
                 }
             }
             Ok(pages)
@@ -58795,7 +59259,7 @@ fn list_background_pages_for_context(
                 )
                 .await
                 {
-                    pages.push(PyPage { inner });
+                    pages.push(PyPage::listed(inner));
                 }
             }
             Ok(pages)

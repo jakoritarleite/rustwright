@@ -2245,7 +2245,10 @@ impl BrowserState {
                     }
                     PageEvent::Closed => closed_targets.push(target_id.clone()),
                     PageEvent::PageCrashed => {}
-                    PageEvent::Navigated { .. } | PageEvent::Download { .. } => {}
+                    PageEvent::Navigated { .. }
+                    | PageEvent::Download { .. }
+                    | PageEvent::ScreencastFrame { .. }
+                    | PageEvent::Popup { .. } => {}
                 }
             }
         }

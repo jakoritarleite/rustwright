@@ -10,8 +10,14 @@ All notable user-facing changes to Rustwright are documented in this file.
   crates to crates.io. The `rustwright-core` package now contains only the
   engine sources.
 
+- Added `PageEvent::Popup` to the native Rust API, with the page that
+  `window.open` or a link into a new window opened. It is set up before its
+  first request, and its dialogs are dismissed while nobody subscribes to its
+  events.
+
 ### Breaking
 
+- `PageEvent` and `RustwrightPageEvent` have a new variant, `Popup`.
 - Removed `disable_playwright_compat()`. Compatibility aliases are now a one-way
   process opt-in.
 - Removed `RUSTWRIGHT_UNSAFE_DOM_FASTPATH`. Click, fill, check, and select
@@ -51,6 +57,8 @@ All notable user-facing changes to Rustwright are documented in this file.
 
 - Fixed a deadlock that could hang an action forever on a page that was
   navigating or loading as an element was looked up on it.
+- Fixed a page that opened a pop-up timing out on every later call. Chromium
+  held the pop-up for a debugger to let it go on, and was never told to.
 - Fixed native drag-and-drop to stop dispatching trailing pointer and mouse release events after a completed drop.
 - Hardened sync and async context creation rollback and close disposal retries.
 - Fixed `show-trace` and `trace` to decode percent-encoded `file:` URLs and to accept Windows drive-letter paths such as `C:\traces\run.zip` instead of rejecting them as remote URLs.
