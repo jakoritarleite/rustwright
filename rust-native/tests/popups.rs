@@ -412,6 +412,25 @@ fn a_popups_dialog_waits_only_for_somebody_who_listens() {
 }
 
 #[test]
+fn a_popups_dialog_is_answered_once_nobody_listens() {
+    let Some(browser) = launch(LaunchOptions::default()) else {
+        return;
+    };
+    let (addr, _) = start_server();
+    let (opener, events) = open(&browser, &format!("http://{addr}/opener"));
+    evaluate(&opener, "void window.open('/asking?alert&1000')");
+    let popup = next_popup(&events);
+    let popup_events = popup.events();
+    let asked = std::iter::from_fn(|| popup_events.recv_timeout(PATIENCE))
+        .any(|event| matches!(event, PageEvent::Dialog { .. }));
+    assert!(asked, "the pop-up never asked");
+    thread::sleep(Duration::from_millis(300));
+    drop(popup_events);
+    assert_works(&opener, "once nobody listens to its pop-up");
+    browser.close().expect("close browser");
+}
+
+#[test]
 fn a_popup_goes_through_the_proxy_from_its_first_request() {
     let (proxy, requests) = start_server();
     let mut options = LaunchOptions::default();
